@@ -2,7 +2,7 @@
   "name": "anti-slop-vscode",
   "displayName": "Anti-Slop Code Analyzer",
   "publisher": "anti-slop",
-  "description": "Analyze codebases for AI-generated patterns with Gemini Flash 2.0 (BYOK)",
+  "description": "Deterministic AST Slop Analyzer + Verified Gemini Refactoring (BYOK)",
   "version": "0.0.1",
   "engines": {
     "vscode": "^1.90.0"
@@ -69,6 +69,18 @@
       {
         "command": "anti-slop.createPipeline",
         "title": "Anti-Slop: Create Analysis Pipeline"
+      },
+      {
+        "command": "anti-slop.scanLocalOnly",
+        "title": "Anti-Slop: Fast Local AST Scan (Offline)"
+      },
+      {
+        "command": "anti-slop.fixDeterministic",
+        "title": "Anti-Slop: Fix Deterministic Issues (0 AI calls)"
+      },
+      {
+        "command": "anti-slop.refactorHotspot",
+        "title": "Anti-Slop: Verified AI Refactor Preview"
       }
     ],
     "configuration": {
@@ -85,11 +97,16 @@
           "default": "gemini-3.8-flash",
           "enum": [
             "gemini-3.8-flash",
-            "gemini-3.8-pro",
-            "gemini-3.0-flash",
-            "gemini-2.5-flash"
+            "gemini-4-hydrogen",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-neon"
           ],
-          "description": "Gemini model to use for analysis (gemini-3.8-flash recommended)",
+          "description": "Gemini model for semantic triage/refactoring (3.8 Flash, 4 Hydrogen, 3.6 Flash, 3.5 Flash-Lite support Free Tier; 4 Carbon/Argon/Neon are Paid Tier)",
           "order": 2
         },
         "antiSlop.useUnifiedScan": {
@@ -161,13 +178,14 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run package",
-    "compile": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node",
-    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --watch",
+    "compile": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --external:@swc/core --format=cjs --platform=node",
+    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --external:@swc/core --format=cjs --platform=node --watch",
     "package": "npm run compile"
   },
   "dependencies": {
-    "@google/genai": "^2.27.0",
-    "@google/generative-ai": "^0.24.1"
+    "@anti-slop/npm-package": "*",
+    "@anti-slop/shared": "*",
+    "@google/genai": "^2.27.0"
   },
   "devDependencies": {
     "@types/node": "20.x",

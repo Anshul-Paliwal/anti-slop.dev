@@ -2,7 +2,18 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { GeminiService, cleanApiKey } from './gemini-client';
 import { SkillManager, SkillAnalysisResult, SkillResult, Finding } from './skills';
-import { runLocalRules, LocalSlopIssue } from './local-rules';
+import {
+    runLocalAnalysis,
+    applyDeterministicFixes,
+    LocalSlopIssue,
+    LocalAnalysisOutput
+} from './local-rules';
+import { AntiSlopCodeActionProvider } from './code-actions';
+import {
+    renderFileDetailsHtml,
+    renderSkillDetailsHtml,
+    renderWorkspaceReportHtml
+} from './webview-templates';
 import {
     ResultsTreeProvider,
     PipelinesTreeProvider,
@@ -23,6 +34,22 @@ interface AnalysisResult {
 interface ExtendedAnalysisResult extends AnalysisResult {
     skillResults?: SkillAnalysisResult;
     localIssues?: LocalSlopIssue[];
+    localAnalysis?: LocalAnalysisOutput;
+}
+
+class VerifiedRefactorProvider implements vscode.TextDocumentContentProvider {
+    private contents = new Map<string, string>();
+    private _onDidChange = new vscode.EventEmitter<vscode.Uri>();
+    readonly onDidChange = this._onDidChange.event;
+
+    setContent(uri: vscode.Uri, content: string): void {
+        this.contents.set(uri.toString(), content);
+        this._onDidChange.fire(uri);
+    }
+
+    provideTextDocumentContent(uri: vscode.Uri): string {
+        return this.contents.get(uri.toString()) ?? '';
+    }
 }
 
 export class AntiSlopAnalyzer {
@@ -34,6 +61,7 @@ export class AntiSlopAnalyzer {
     private diagnosticCollection: vscode.DiagnosticCollection;
     public resultsTreeProvider: ResultsTreeProvider;
     public pipelinesTreeProvider: PipelinesTreeProvider;
+    public refactorContentProvider: VerifiedRefactorProvider;
 
     constructor(private context: vscode.ExtensionContext) {
         this.outputChannel = vscode.window.createOutputChannel('Anti-Slop');
@@ -45,8 +73,13 @@ export class AntiSlopAnalyzer {
 
         this.resultsTreeProvider = new ResultsTreeProvider();
         this.pipelinesTreeProvider = new PipelinesTreeProvider();
+        this.refactorContentProvider = new VerifiedRefactorProvider();
 
         this.loadPipelines();
+    }
+
+    getLocalIssuesForUri(uri: vscode.Uri): LocalSlopIssue[] {
+        return this.results.get(uri.fsPath)?.localIssues ?? [];
     }
 
     /**
@@ -205,9 +238,13 @@ export class AntiSlopAnalyzer {
 
     /**
      * Main analysis method for a single file.
-     * Combines fast local heuristics + Gemini Free Tier LLM analysis.
+     * Runs deterministic SWC AST analysis + Slop Index first, then optional targeted Gemini scan.
      */
-    async analyzeFile(fileUri: vscode.Uri, forceUnified: boolean = true): Promise<void> {
+    async analyzeFile(
+        fileUri: vscode.Uri,
+        forceUnified: boolean = true,
+        localOnly: boolean = false
+    ): Promise<void> {
         const document = await vscode.workspace.openTextDocument(fileUri);
         const code = document.getText();
         const fileName = path.basename(fileUri.fsPath);
@@ -215,13 +252,15 @@ export class AntiSlopAnalyzer {
         const enableLocal = config.get<boolean>('enableLocalHeuristics', true);
         const useUnified = forceUnified || config.get<boolean>('useUnifiedScan', true);
 
-        // 1. Run zero-cost local heuristic checks immediately
+        // 1. Run zero-cost deterministic SWC AST engine immediately
+        let localAnalysis: LocalAnalysisOutput | undefined;
         let localIssues: LocalSlopIssue[] = [];
-        if (enableLocal) {
-            localIssues = runLocalRules(code, fileName);
+        if (enableLocal || localOnly) {
+            localAnalysis = runLocalAnalysis(code, fileName, fileUri.fsPath);
+            localIssues = localAnalysis.issues;
         }
 
-        const hasKey = await this.ensureApiKey();
+        const hasKey = localOnly ? false : await this.ensureApiKey();
 
         await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
@@ -230,22 +269,28 @@ export class AntiSlopAnalyzer {
         }, async (progress) => {
             try {
                 let aiFindings: Finding[] = [];
-                let overallScore = 0;
-                let patterns: string[] = [];
-                let suggestions: string[] = [];
+                const deterministicScore = localAnalysis
+                    ? localAnalysis.score.slopIndex / 100
+                    : 0;
+                let overallScore = deterministicScore;
+                let patterns: string[] = localIssues.map(i => `[${i.ruleId}] ${i.message}`);
+                let suggestions: string[] = localIssues.map(i => i.remediationSuggestion);
                 let skillResult: SkillAnalysisResult | undefined;
 
-                if (hasKey) {
+                if (hasKey && !localOnly) {
                     try {
                         if (useUnified) {
-                            progress.report({ message: 'Running Gemini Unified scan (1 API call)...' });
+                            progress.report({ message: 'Running Gemini targeted audit...' });
                             skillResult = await this.skillManager.analyzeUnified(code, fileName, (msg) => {
                                 progress.report({ message: msg });
                             });
-                            overallScore = skillResult.overallScore;
                             aiFindings = skillResult.results.flatMap(r => r.findings);
-                            patterns = aiFindings.map(f => f.pattern);
-                            suggestions = aiFindings.map(f => f.suggestion);
+                            // Blend deterministic Slop Index (70%) with semantic signal (30%) so AST metrics stay primary
+                            overallScore = Number(
+                                Math.min(1, deterministicScore * 0.7 + skillResult.overallScore * 0.3).toFixed(2)
+                            );
+                            patterns = [...patterns, ...aiFindings.map(f => f.pattern)];
+                            suggestions = [...suggestions, ...aiFindings.map(f => f.suggestion)];
                         } else {
                             progress.report({ message: 'Querying Gemini model...' });
                             const prompt = `Analyze this code for "vibe-coded" patterns - characteristics of AI-generated code that may lack human engineering judgment:
@@ -296,11 +341,15 @@ Respond in JSON format:
                     }
                 }
 
-                // If AI was skipped or failed, compute score from local issues
-                if ((!hasKey || aiFindings.length === 0) && localIssues.length > 0) {
-                    overallScore = Math.min(1.0, localIssues.length * 0.25);
-                    patterns = localIssues.map(i => i.message);
-                    suggestions = localIssues.map(i => i.remediationSuggestion);
+                // If AI was skipped or failed, preserve deterministic Slop Index and local suggestions
+                if (!hasKey || aiFindings.length === 0) {
+                    overallScore = localAnalysis
+                        ? localAnalysis.score.slopIndex / 100
+                        : Math.min(1.0, localIssues.length * 0.25);
+                    if (localIssues.length > 0) {
+                        patterns = localIssues.map(i => `[${i.ruleId}] ${i.message}`);
+                        suggestions = localIssues.map(i => i.remediationSuggestion);
+                    }
                 }
 
                 const extendedResult: ExtendedAnalysisResult = {
@@ -312,7 +361,8 @@ Respond in JSON format:
                     timestamp: new Date(),
                     findings: aiFindings,
                     skillResults: skillResult,
-                    localIssues
+                    localIssues,
+                    localAnalysis
                 };
 
                 this.results.set(fileUri.fsPath, extendedResult);
@@ -326,24 +376,28 @@ Respond in JSON format:
 
                 if (overallScore >= threshold) {
                     vscode.window.showWarningMessage(
-                        `⚠️ ${fileName} flagged with high vibe-code score: ${pct}% (${aiFindings.length + localIssues.length} issues)`,
+                        `⚠️ ${fileName} flagged with Slop Index: ${pct}% (${aiFindings.length + localIssues.length} issues)`,
                         'Show Details',
                         'Show Report'
                     ).then(sel => {
                         if (sel === 'Show Details') {
-                            if (skillResult) {
-                                this.showSkillResultDetails(skillResult);
-                            } else {
-                                this.showResultDetails(extendedResult);
-                            }
+                            this.showResultDetails(extendedResult);
                         } else if (sel === 'Show Report') {
                             this.showReport();
                         }
                     });
                 } else {
                     vscode.window.showInformationMessage(
-                        `✅ ${fileName} scan complete. Vibe score: ${pct}% (${aiFindings.length + localIssues.length} issues found)`
-                    );
+                        `✅ ${fileName} scan complete. Slop Index: ${pct}% (${aiFindings.length + localIssues.length} issues found)`,
+                        'Show Details',
+                        'Show Report'
+                    ).then(sel => {
+                        if (sel === 'Show Details') {
+                            this.showResultDetails(extendedResult);
+                        } else if (sel === 'Show Report') {
+                            this.showReport();
+                        }
+                    });
                 }
             } catch (err: any) {
                 const msg = err?.message || String(err);
@@ -400,7 +454,7 @@ Respond in JSON format:
                     'Show Details'
                 ).then(sel => {
                     if (sel === 'Show Details') {
-                        this.showSkillResultDetails(skillResult);
+                        this.showSkillResultDetails(skillResult, fileUri.fsPath);
                     }
                 });
             } catch (err: any) {
@@ -474,7 +528,8 @@ Respond in JSON format:
     }
 
     /**
-     * Scan workspace with Free-Tier pacing (4s interval) to protect 15 RPM quota.
+     * Scan workspace deterministically first (0 API calls), then optionally run Gemini
+     * ONLY on files flagged with AST hotspots or high complexity.
      */
     async analyzeWorkspace(): Promise<void> {
         const config = vscode.workspace.getConfiguration('antiSlop');
@@ -491,54 +546,215 @@ Respond in JSON format:
             return;
         }
 
+        // Stage 1: Instant deterministic local AST triage across all workspace files
+        const hotspots: vscode.Uri[] = [];
+        for (const file of files) {
+            try {
+                const doc = await vscode.workspace.openTextDocument(file);
+                const code = doc.getText();
+                const fileName = path.basename(file.fsPath);
+                const localAnalysis = runLocalAnalysis(code, fileName, file.fsPath);
+                const score = localAnalysis.score.slopIndex / 100;
+                const localIssues = localAnalysis.issues;
+
+                const extendedResult: ExtendedAnalysisResult = {
+                    file: fileName,
+                    filePath: file.fsPath,
+                    score,
+                    patterns: localIssues.map(i => `[${i.ruleId}] ${i.message}`),
+                    suggestions: localIssues.map(i => i.remediationSuggestion),
+                    timestamp: new Date(),
+                    findings: [],
+                    localIssues,
+                    localAnalysis
+                };
+                this.results.set(file.fsPath, extendedResult);
+                this.updateDiagnostics(file, [], localIssues);
+
+                if (localIssues.length > 0 || localAnalysis.score.slopIndex >= 20) {
+                    hotspots.push(file);
+                }
+            } catch (err: any) {
+                this.outputChannel.appendLine(`Local AST skip ${file.fsPath}: ${err?.message || err}`);
+            }
+        }
+        this.resultsTreeProvider.refresh(this.convertToTreeResults());
+
+        const { key } = await this.geminiService.getApiKey();
+        if (!key || hotspots.length === 0) {
+            vscode.window.showInformationMessage(
+                `Local AST scan complete for ${files.length} file(s): ${hotspots.length} hotspot file(s) found (0 API calls).`,
+                'Show Report'
+            ).then(sel => {
+                if (sel === 'Show Report') this.showReport();
+            });
+            return;
+        }
+
         const proceed = await vscode.window.showInformationMessage(
-            `Found ${files.length} file(s). On Gemini Free Tier (15 RPM), workspace analysis will pace requests (${Math.round(pacingMs / 1000)}s apart) to prevent 429 errors. Proceed?`,
-            'Start Scan',
-            'Cancel'
+            `Local AST scan finished ${files.length} files and isolated ${hotspots.length} hotspot(s). Run targeted Gemini audit on those ${hotspots.length} hotspot(s) only?`,
+            'Audit Hotspots with Gemini',
+            'Keep Local AST Results Only'
         );
 
-        if (proceed !== 'Start Scan') return;
+        if (proceed !== 'Audit Hotspots with Gemini') return;
 
         await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
-            title: 'Analyzing workspace...',
+            title: `Auditing ${hotspots.length} hotspot(s)...`,
             cancellable: true
         }, async (progress, token) => {
             let analyzed = 0;
-            for (let i = 0; i < files.length; i++) {
+            for (let i = 0; i < hotspots.length; i++) {
                 if (token.isCancellationRequested) {
-                    vscode.window.showWarningMessage('Workspace scan canceled.');
+                    vscode.window.showWarningMessage('Hotspot AI audit canceled.');
                     break;
                 }
 
-                const file = files[i];
+                const file = hotspots[i];
                 progress.report({
-                    increment: (100 / files.length),
-                    message: `${i + 1}/${files.length}: ${path.basename(file.fsPath)}`
+                    increment: (100 / hotspots.length),
+                    message: `${i + 1}/${hotspots.length}: ${path.basename(file.fsPath)}`
                 });
 
                 try {
-                    // Unified single-prompt scan per file
-                    await this.analyzeFile(file, true);
+                    await this.analyzeFile(file, true, false);
                     analyzed++;
                 } catch (error: any) {
                     this.outputChannel.appendLine(`Skipped ${file.fsPath}: ${error?.message || error}`);
                 }
 
-                // Pacing between files to stay under 15 RPM
-                if (i < files.length - 1) {
+                if (i < hotspots.length - 1) {
                     await new Promise(resolve => setTimeout(resolve, pacingMs));
                 }
             }
 
             vscode.window.showInformationMessage(
-                `Workspace scan complete! Analyzed ${analyzed}/${files.length} file(s).`,
+                `Workspace audit complete! Scanned ${files.length} locally, AI-audited ${analyzed}/${hotspots.length} hotspot(s).`,
                 'Show Report'
             ).then(sel => {
                 if (sel === 'Show Report') {
                     this.showReport();
                 }
             });
+        });
+    }
+
+    /**
+     * Apply all deterministic AST fixes in the active document with zero AI calls.
+     */
+    async fixDeterministic(fileUri: vscode.Uri): Promise<void> {
+        const document = await vscode.workspace.openTextDocument(fileUri);
+        const code = document.getText();
+        const fileName = path.basename(fileUri.fsPath);
+        const analysis = runLocalAnalysis(code, fileName, fileUri.fsPath);
+        const { updatedSource, appliedCount } = applyDeterministicFixes(code, analysis.issues);
+
+        if (appliedCount === 0 || updatedSource === code) {
+            vscode.window.showInformationMessage(`No deterministic auto-fixes available in ${fileName}.`);
+            return;
+        }
+
+        const edit = new vscode.WorkspaceEdit();
+        const fullRange = new vscode.Range(
+            document.positionAt(0),
+            document.positionAt(code.length)
+        );
+        edit.replace(fileUri, fullRange, updatedSource);
+        await vscode.workspace.applyEdit(edit);
+        await document.save();
+
+        vscode.window.showInformationMessage(
+            `✅ Applied ${appliedCount} deterministic fix(es) in ${fileName} (0 AI calls).`
+        );
+        await this.analyzeFile(fileUri, true, true);
+    }
+
+    /**
+     * Generate an AI refactor proposal for flagged AST hotspots, verify it with the
+     * deterministic AST engine, and preview side-by-side in a VS Code diff editor.
+     */
+    async refactorHotspot(fileUri: vscode.Uri): Promise<void> {
+        const hasKey = await this.ensureApiKey();
+        if (!hasKey) return;
+
+        const document = await vscode.workspace.openTextDocument(fileUri);
+        const code = document.getText();
+        const fileName = path.basename(fileUri.fsPath);
+        const beforeAnalysis = runLocalAnalysis(code, fileName, fileUri.fsPath);
+
+        if (beforeAnalysis.issues.length === 0) {
+            vscode.window.showInformationMessage(
+                `${fileName} has Slop Index ${beforeAnalysis.score.slopIndex}/100 and 0 AST issues — no AI refactor needed.`
+            );
+            return;
+        }
+
+        const issueList = beforeAnalysis.issues
+            .map((i) => `- [${i.ruleId}] Line ${i.line}: ${i.message} -> ${i.remediationSuggestion}`)
+            .join('\n');
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Anti-Slop: Generating & verifying refactor for ${fileName}...`,
+            cancellable: false
+        }, async () => {
+            try {
+                const prompt = `You are a senior software engineer fixing concrete static analysis findings.
+File: ${fileName}
+
+Static analysis findings to resolve (Slop Index before: ${beforeAnalysis.score.slopIndex}/100):
+${issueList}
+
+Original code:
+\`\`\`
+${code}
+\`\`\`
+
+Return ONLY valid JSON:
+{
+  "summary": "<short summary of changes>",
+  "refactoredCode": "<complete updated file content preserving all existing functionality>"
+}`;
+
+                const raw = await this.geminiService.generateWithRetry(prompt, {
+                    jsonMode: true,
+                });
+
+                let jsonText = raw;
+                const match = raw.match(/```(?:json)?\s*(\{[\s\S]*\})\s*```/);
+                if (match) jsonText = match[1];
+                const parsed = JSON.parse(jsonText);
+
+                if (typeof parsed.refactoredCode !== 'string' || !parsed.refactoredCode.trim()) {
+                    throw new Error('Model returned empty refactoredCode.');
+                }
+
+                // Closed-loop verification using our deterministic SWC AST engine
+                const afterAnalysis = runLocalAnalysis(
+                    parsed.refactoredCode,
+                    fileName,
+                    fileUri.fsPath
+                );
+
+                const previewUri = vscode.Uri.parse(
+                    `antislop-refactor://${encodeURIComponent(fileName)}?ts=${Date.now()}`
+                );
+                this.refactorContentProvider.setContent(previewUri, parsed.refactoredCode);
+
+                await vscode.commands.executeCommand(
+                    'vscode.diff',
+                    fileUri,
+                    previewUri,
+                    `Anti-Slop Verified Refactor (${beforeAnalysis.score.slopIndex} → ${afterAnalysis.score.slopIndex}): ${fileName}`
+                );
+
+                vscode.window.showInformationMessage(
+                    `Verified Refactor: Slop Index ${beforeAnalysis.score.slopIndex} → ${afterAnalysis.score.slopIndex} (${beforeAnalysis.issues.length} → ${afterAnalysis.issues.length} AST issues). ${parsed.summary || ''}`
+                );
+            } catch (err: any) {
+                vscode.window.showErrorMessage(`Verified AI refactor failed: ${err?.message || err}`);
+            }
         });
     }
 
@@ -625,260 +841,61 @@ Respond in JSON format:
         return treeMap;
     }
 
-    showResultDetails(result: AnalysisResult): void {
-        const panel = vscode.window.createWebviewPanel(
-            'antiSlopDetails',
-            `Analysis: ${result.file}`,
-            vscode.ViewColumn.Two,
-            {}
-        );
-        panel.webview.html = this.getDetailsHtml(result);
+    private attachWebviewMessageHandler(panel: vscode.WebviewPanel): void {
+        panel.webview.onDidReceiveMessage(async (msg) => {
+            if (!msg || !msg.filePath) return;
+            const uri = vscode.Uri.file(msg.filePath);
+
+            if (msg.type === 'openFile') {
+                const line = Math.max(0, (Number(msg.line) || 1) - 1);
+                const doc = await vscode.workspace.openTextDocument(uri);
+                const editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+                const pos = new vscode.Position(line, 0);
+                editor.selection = new vscode.Selection(pos, pos);
+                editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+            } else if (msg.type === 'fixDeterministic') {
+                await this.fixDeterministic(uri);
+                const refreshed = this.results.get(uri.fsPath);
+                if (refreshed) {
+                    panel.webview.html = renderFileDetailsHtml(refreshed);
+                }
+            } else if (msg.type === 'refactorHotspot') {
+                await this.refactorHotspot(uri);
+            }
+        });
     }
 
-    showSkillResultDetails(skillResult: SkillAnalysisResult): void {
+    showResultDetails(result: ExtendedAnalysisResult): void {
         const panel = vscode.window.createWebviewPanel(
-            'antiSlopSkillDetails',
-            `Skill Analysis: ${skillResult.fileName}`,
+            'antiSlopDetails',
+            `AntiSlop Review: ${result.file}`,
             vscode.ViewColumn.Two,
             { enableScripts: true }
         );
-        panel.webview.html = this.getSkillDetailsHtml(skillResult);
+        panel.webview.html = renderFileDetailsHtml(result);
+        this.attachWebviewMessageHandler(panel);
+    }
+
+    showSkillResultDetails(skillResult: SkillAnalysisResult, filePath?: string): void {
+        const panel = vscode.window.createWebviewPanel(
+            'antiSlopSkillDetails',
+            `AntiSlop Audit: ${skillResult.fileName}`,
+            vscode.ViewColumn.Two,
+            { enableScripts: true }
+        );
+        panel.webview.html = renderSkillDetailsHtml(skillResult, filePath);
+        this.attachWebviewMessageHandler(panel);
     }
 
     showReport(): void {
         const panel = vscode.window.createWebviewPanel(
             'antiSlopReport',
-            'Anti-Slop Analysis Report',
+            'AntiSlop Workspace Report',
             vscode.ViewColumn.Two,
-            {}
+            { enableScripts: true }
         );
-        panel.webview.html = this.getReportHtml();
-    }
-
-    private getDetailsHtml(result: AnalysisResult): string {
-        const scoreColor = result.score >= 0.7 ? '#f44336' :
-                          result.score >= 0.4 ? '#ff9800' : '#4caf50';
-
-        return `<!DOCTYPE html>
-<html>
-<head>
-    <style>
-        body { font-family: 'Segoe UI', sans-serif; padding: 20px; }
-        .score { font-size: 48px; font-weight: bold; color: ${scoreColor}; }
-        .section { margin: 20px 0; }
-        .pattern, .suggestion { 
-            background: #f5f5f5; 
-            padding: 10px; 
-            margin: 5px 0; 
-            border-radius: 4px;
-            border-left: 3px solid ${scoreColor};
-        }
-        h2 { color: #333; border-bottom: 2px solid #ddd; padding-bottom: 10px; }
-    </style>
-</head>
-<body>
-    <h1>Analysis: ${result.file}</h1>
-    <div class="score">${(result.score * 100).toFixed(0)}%</div>
-    <p>Vibe-Code Confidence Score</p>
-    
-    <div class="section">
-        <h2>Detected Patterns (${result.patterns.length})</h2>
-        ${result.patterns.map(p => `<div class="pattern">⚠️ ${p}</div>`).join('')}
-    </div>
-    
-    <div class="section">
-        <h2>Suggestions (${result.suggestions.length})</h2>
-        ${result.suggestions.map(s => `<div class="suggestion">💡 ${s}</div>`).join('')}
-    </div>
-    
-    <p><small>Analyzed: ${result.timestamp.toLocaleString()}</small></p>
-</body>
-</html>`;
-    }
-
-    private getSkillDetailsHtml(skillResult: SkillAnalysisResult): string {
-        const scoreColor = skillResult.overallScore >= 0.7 ? '#f44336' : 
-                          skillResult.overallScore >= 0.4 ? '#ff9800' : '#4caf50';
-
-        const severityColors: Record<string, string> = {
-            critical: '#d32f2f',
-            high: '#f44336',
-            medium: '#ff9800',
-            low: '#ffc107',
-            info: '#2196f3'
-        };
-
-        const skillsByCategory = new Map<string, SkillResult[]>();
-        for (const result of skillResult.results) {
-            const existing = skillsByCategory.get(result.category) || [];
-            existing.push(result);
-            skillsByCategory.set(result.category, existing);
-        }
-
-        let categorySections = '';
-        for (const [category, results] of skillsByCategory) {
-            const categoryScore = results.reduce((sum, r) => sum + r.score, 0) / results.length;
-            const categoryColor = categoryScore >= 0.7 ? '#f44336' : 
-                                 categoryScore >= 0.4 ? '#ff9800' : '#4caf50';
-
-            categorySections += `
-                <div class="category-section">
-                    <h2>
-                        ${category} 
-                        <span style="color: ${categoryColor}; font-size: 0.8em;">
-                            ${(categoryScore * 100).toFixed(0)}%
-                        </span>
-                    </h2>
-                    ${results.map(r => `
-                        <div class="skill-result">
-                            <h3>${r.skillName}</h3>
-                            <div class="skill-score" style="color: ${r.score >= 0.7 ? '#f44336' : r.score >= 0.4 ? '#ff9800' : '#4caf50'}">
-                                ${(r.score * 100).toFixed(0)}%
-                            </div>
-                            <div class="findings">
-                                ${r.findings.map(f => `
-                                    <div class="finding" style="border-left: 4px solid ${severityColors[f.severity] || '#999'}">
-                                        <div class="finding-header">
-                                            <span class="severity ${f.severity}">${f.severity.toUpperCase()}</span>
-                                            <span class="pattern-name">${f.pattern}</span>
-                                        </div>
-                                        <div class="finding-description">${f.description}</div>
-                                        <div class="finding-suggestion">
-                                            <strong>💡 Suggestion:</strong> ${f.suggestion}
-                                        </div>
-                                        ${f.lineRange ? `<div class="line-range">Lines ${f.lineRange.start}-${f.lineRange.end}</div>` : ''}
-                                    </div>
-                                `).join('')}
-                            </div>
-                        </div>
-                    `).join('')}
-                </div>
-            `;
-        }
-
-        return `<!DOCTYPE html>
-<html>
-<head>
-    <style>
-        body { font-family: 'Segoe UI', sans-serif; padding: 20px; background: #fafafa; color: #222; }
-        .header { background: white; padding: 20px; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
-        .overall-score { font-size: 64px; font-weight: bold; color: ${scoreColor}; margin: 10px 0; }
-        .category-section { background: white; padding: 20px; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
-        h2 { color: #333; border-bottom: 2px solid #ddd; padding-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
-        h3 { color: #555; margin-top: 0; }
-        .skill-result { margin: 20px 0; padding: 15px; background: #f9f9f9; border-radius: 6px; }
-        .skill-score { font-size: 32px; font-weight: bold; margin: 10px 0; }
-        .findings { margin-top: 15px; }
-        .finding { background: white; padding: 15px; margin: 10px 0; border-radius: 4px; border-left: 4px solid #ddd; }
-        .finding-header { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
-        .severity { padding: 4px 8px; border-radius: 4px; font-size: 0.75em; font-weight: bold; color: white; }
-        .severity.critical { background: #d32f2f; }
-        .severity.high { background: #f44336; }
-        .severity.medium { background: #ff9800; }
-        .severity.low { background: #ffc107; color: #333; }
-        .severity.info { background: #2196f3; }
-        .pattern-name { font-weight: 600; color: #333; }
-        .finding-description { color: #555; margin: 8px 0; line-height: 1.5; }
-        .finding-suggestion { background: #e3f2fd; padding: 10px; border-radius: 4px; margin-top: 10px; color: #1565c0; line-height: 1.5; }
-        .line-range { font-size: 0.85em; color: #888; margin-top: 8px; }
-        .stats { display: flex; gap: 20px; margin-top: 20px; }
-        .stat { flex: 1; text-align: center; }
-        .stat-value { font-size: 32px; font-weight: bold; color: #333; }
-        .stat-label { color: #666; font-size: 0.9em; }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <h1>Skill Analysis: ${skillResult.fileName}</h1>
-        <div class="overall-score">${(skillResult.overallScore * 100).toFixed(0)}%</div>
-        <p>Overall Vibe-Code Score</p>
-        <div class="stats">
-            <div class="stat">
-                <div class="stat-value">${skillResult.results.length}</div>
-                <div class="stat-label">Skills Run</div>
-            </div>
-            <div class="stat">
-                <div class="stat-value">${skillResult.results.reduce((sum, r) => sum + r.findings.length, 0)}</div>
-                <div class="stat-label">Total Findings</div>
-            </div>
-        </div>
-        <p><small>Analyzed: ${skillResult.timestamp.toLocaleString()}</small></p>
-    </div>
-    ${categorySections}
-</body>
-</html>`;
-    }
-
-    private getReportHtml(): string {
-        const results = Array.from(this.results.values());
-        const avgScore = results.length > 0 
-            ? results.reduce((sum, r) => sum + r.score, 0) / results.length 
-            : 0;
-        const highRisk = results.filter(r => r.score >= 0.7).length;
-        const mediumRisk = results.filter(r => r.score >= 0.4 && r.score < 0.7).length;
-        const lowRisk = results.filter(r => r.score < 0.4).length;
-
-        return `<!DOCTYPE html>
-<html>
-<head>
-    <style>
-        body { font-family: 'Segoe UI', sans-serif; padding: 20px; }
-        .stats { display: flex; gap: 20px; margin: 20px 0; }
-        .stat { flex: 1; background: #f5f5f5; padding: 15px; border-radius: 8px; }
-        .stat-value { font-size: 32px; font-weight: bold; }
-        .high { color: #f44336; }
-        .medium { color: #ff9800; }
-        .low { color: #4caf50; }
-        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }
-        th { background: #333; color: white; }
-        tr:hover { background: #f5f5f5; }
-    </style>
-</head>
-<body>
-    <h1>Anti-Slop Analysis Report</h1>
-    <p>Total files analyzed: ${results.length}</p>
-    
-    <div class="stats">
-        <div class="stat">
-            <div class="stat-value">${(avgScore * 100).toFixed(0)}%</div>
-            <div>Average Score</div>
-        </div>
-        <div class="stat">
-            <div class="stat-value high">${highRisk}</div>
-            <div>High Risk (≥70%)</div>
-        </div>
-        <div class="stat">
-            <div class="stat-value medium">${mediumRisk}</div>
-            <div>Medium Risk (40-69%)</div>
-        </div>
-        <div class="stat">
-            <div class="stat-value low">${lowRisk}</div>
-            <div>Low Risk (<40%)</div>
-        </div>
-    </div>
-    
-    <h2>File Results</h2>
-    <table>
-        <tr>
-            <th>File</th>
-            <th>Score</th>
-            <th>Issues</th>
-            <th>Timestamp</th>
-        </tr>
-        ${results.sort((a, b) => b.score - a.score).map(r => `
-            <tr>
-                <td>${r.file}</td>
-                <td class="${r.score >= 0.7 ? 'high' : r.score >= 0.4 ? 'medium' : 'low'}">
-                    ${(r.score * 100).toFixed(0)}%
-                </td>
-                <td>${(r.findings?.length ?? 0) + (r.localIssues?.length ?? 0)}</td>
-                <td><small>${r.timestamp.toLocaleString()}</small></td>
-            </tr>
-        `).join('')}
-    </table>
-</body>
-</html>`;
+        panel.webview.html = renderWorkspaceReportHtml(Array.from(this.results.values()));
+        this.attachWebviewMessageHandler(panel);
     }
 
     async createPipeline(): Promise<void> {
@@ -926,9 +943,24 @@ Respond in JSON format:
 export function activate(context: vscode.ExtensionContext) {
     const analyzer = new AntiSlopAnalyzer(context);
 
-    // Register Activity Bar Tree Views
+    // Register Activity Bar Tree Views & Virtual Diff Content Provider
     vscode.window.registerTreeDataProvider('antiSlopResults', analyzer.resultsTreeProvider);
     vscode.window.registerTreeDataProvider('antiSlopPipelines', analyzer.pipelinesTreeProvider);
+    context.subscriptions.push(
+        vscode.workspace.registerTextDocumentContentProvider(
+            'antislop-refactor',
+            analyzer.refactorContentProvider
+        )
+    );
+
+    // Register Zero-API Deterministic Quick Fix Provider
+    context.subscriptions.push(
+        vscode.languages.registerCodeActionsProvider(
+            ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'],
+            new AntiSlopCodeActionProvider((uri) => analyzer.getLocalIssuesForUri(uri)),
+            { providedCodeActionKinds: AntiSlopCodeActionProvider.providedCodeActionKinds }
+        )
+    );
 
     // 1. API Key Configuration & Helper Commands
     context.subscriptions.push(
@@ -1003,15 +1035,39 @@ export function activate(context: vscode.ExtensionContext) {
         }),
         vscode.commands.registerCommand('anti-slop.createPipeline', async () => {
             await analyzer.createPipeline();
+        }),
+        vscode.commands.registerCommand('anti-slop.scanLocalOnly', async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor) {
+                vscode.window.showErrorMessage('No active file to analyze');
+                return;
+            }
+            await analyzer.analyzeFile(editor.document.uri, true, true);
+        }),
+        vscode.commands.registerCommand('anti-slop.fixDeterministic', async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor) {
+                vscode.window.showErrorMessage('No active file to fix');
+                return;
+            }
+            await analyzer.fixDeterministic(editor.document.uri);
+        }),
+        vscode.commands.registerCommand('anti-slop.refactorHotspot', async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor) {
+                vscode.window.showErrorMessage('No active file to refactor');
+                return;
+            }
+            await analyzer.refactorHotspot(editor.document.uri);
         })
     );
 
-    // 4. Auto-analyze on Save Listener
+    // 4. Auto-analyze on Save Listener (runs deterministic SWC AST scan locally with 0 AI calls)
     context.subscriptions.push(
         vscode.workspace.onDidSaveTextDocument(async (document) => {
             const config = vscode.workspace.getConfiguration('antiSlop');
             if (config.get<boolean>('autoAnalyzeOnSave')) {
-                await analyzer.analyzeFile(document.uri);
+                await analyzer.analyzeFile(document.uri, true, true);
             }
         })
     );

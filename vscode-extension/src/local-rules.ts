@@ -1,120 +1,197 @@
+import type { CodebaseMetrics, SlopScoreBreakdown, TextEdit } from '@anti-slop/shared';
+import { analyzeSource, applyEditsToSource } from '@anti-slop/npm-package';
+
 export interface LocalSlopIssue {
-    id: string;
-    ruleId: string;
-    category: 'artifact' | 'logic' | 'security' | 'react';
-    severity: 'error' | 'warning' | 'info';
-    message: string;
-    explanation: string;
-    line: number;
-    column: number;
-    endLine?: number;
-    endColumn?: number;
-    remediationSuggestion: string;
+  id: string;
+  ruleId: string;
+  category: 'artifact' | 'logic' | 'security' | 'react' | 'tailwind-css';
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  explanation: string;
+  line: number;
+  column: number;
+  endLine?: number;
+  endColumn?: number;
+  remediationSuggestion: string;
+  fix?: TextEdit;
+}
+
+export interface LocalAnalysisOutput {
+  issues: LocalSlopIssue[];
+  score: SlopScoreBreakdown;
+  metrics: CodebaseMetrics;
+  engine: 'swc-ast' | 'regex-fallback';
+}
+
+function mapCategory(
+  category: string
+): LocalSlopIssue['category'] {
+  if (category === 'component') return 'react';
+  if (
+    category === 'artifact' ||
+    category === 'logic' ||
+    category === 'security' ||
+    category === 'tailwind-css'
+  ) {
+    return category;
+  }
+  return 'logic';
+}
+
+function mapSeverity(severity: string): LocalSlopIssue['severity'] {
+  if (severity === 'error' || severity === 'warning') return severity;
+  return 'info';
 }
 
 /**
- * Run deterministic static heuristic checks (mirrored from anti-slop CLI)
- * instantly in-memory without making any LLM API calls.
+ * Run deterministic SWC AST analysis + Slop Index scoring locally with zero API calls.
+ * Falls back to lightweight regex checks only for non-JS/TS files or if AST parsing is unavailable.
  */
-export function runLocalRules(source: string, fileName: string): LocalSlopIssue[] {
-    const issues: LocalSlopIssue[] = [];
-    const lines = source.split('\n');
+export function runLocalAnalysis(
+  source: string,
+  fileName: string,
+  absolutePath?: string
+): LocalAnalysisOutput {
+  const isJsTs = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(fileName);
 
-    lines.forEach((lineText, index) => {
-        const lineNum = index + 1;
+  if (isJsTs) {
+    try {
+      const result = analyzeSource(source, fileName, {
+        absolutePath,
+        auditLocalImports: Boolean(absolutePath),
+      });
 
-        // 1. ARTIFACT-001: Console calls
-        const consoleMatch = lineText.match(/\bconsole\.(log|warn|error|debug|info|trace)\s*\(/);
-        if (consoleMatch && !lineText.trim().startsWith('//') && !lineText.trim().startsWith('*')) {
-            const col = consoleMatch.index ? consoleMatch.index + 1 : 1;
-            issues.push({
-                id: `local-artifact-001-${lineNum}`,
-                ruleId: 'ARTIFACT-001',
-                category: 'artifact',
-                severity: 'warning',
-                message: `console.${consoleMatch[1]}() left in code`,
-                explanation: 'Leftover debugging statements are a hallmark of AI-generated code. Remove or use a structured logger.',
-                line: lineNum,
-                column: col,
-                endLine: lineNum,
-                endColumn: col + consoleMatch[0].length,
-                remediationSuggestion: `Remove console.${consoleMatch[1]}() before shipping.`
-            });
-        }
+      if (!result.parseError) {
+        const issues: LocalSlopIssue[] = result.issues.map((issue) => ({
+          id: issue.id,
+          ruleId: issue.ruleId,
+          category: mapCategory(issue.category),
+          severity: mapSeverity(issue.severity),
+          message: issue.message,
+          explanation: issue.explanation,
+          line: issue.location.line,
+          column: issue.location.column,
+          endLine: issue.location.endLine,
+          endColumn: issue.location.endColumn,
+          remediationSuggestion:
+            issue.remediationSuggestion || 'Address this static analysis finding.',
+          fix: issue.fix,
+        }));
 
-        // 2. ARTIFACT-002: Debugger statements
-        const debuggerMatch = lineText.match(/\bdebugger\s*;?/);
-        if (debuggerMatch && !lineText.trim().startsWith('//') && !lineText.trim().startsWith('*')) {
-            const col = debuggerMatch.index ? debuggerMatch.index + 1 : 1;
-            issues.push({
-                id: `local-artifact-002-${lineNum}`,
-                ruleId: 'ARTIFACT-002',
-                category: 'artifact',
-                severity: 'error',
-                message: 'debugger statement left in code',
-                explanation: 'Debugger breakpoints freeze client execution and must never ship to production.',
-                line: lineNum,
-                column: col,
-                endLine: lineNum,
-                endColumn: col + debuggerMatch[0].length,
-                remediationSuggestion: 'Remove the debugger statement.'
-            });
-        }
+        return {
+          issues,
+          score: result.score,
+          metrics: result.metrics,
+          engine: 'swc-ast',
+        };
+      }
+    } catch {
+      // Fall back to regex heuristics if native SWC fails to load in an isolated host
+    }
+  }
 
-        // 3. LOGIC-002: Empty catch blocks
-        if (/catch\s*\([^)]*\)\s*\{\s*\}/.test(lineText)) {
-            issues.push({
-                id: `local-logic-002-${lineNum}`,
-                ruleId: 'LOGIC-002',
-                category: 'logic',
-                severity: 'warning',
-                message: 'Empty catch block silently swallows errors',
-                explanation: 'AI often creates empty catch clauses that swallow runtime exceptions without logging or handling.',
-                line: lineNum,
-                column: 1,
-                endLine: lineNum,
-                endColumn: lineText.length,
-                remediationSuggestion: 'Log the error or handle it properly.'
-            });
-        }
+  const fallbackIssues = runRegexFallback(source);
+  const penalty = Math.min(100, fallbackIssues.length * 12);
+  return {
+    issues: fallbackIssues,
+    score: {
+      slopIndex: penalty,
+      grade: penalty <= 10 ? 'A' : penalty <= 25 ? 'B' : penalty <= 45 ? 'C' : 'D',
+      penalties: {
+        artifact: penalty,
+        logic: 0,
+        security: 0,
+        tailwind: 0,
+        component: 0,
+        clones: 0,
+        complexity: 0,
+      },
+    },
+    metrics: {
+      totalLines: source.split('\n').length,
+      codeLines: source.split('\n').filter((l) => l.trim().length > 0).length,
+      commentLines: 0,
+      functionCount: 0,
+      avgCyclomaticComplexity: 1,
+      maxCyclomaticComplexity: 0,
+      maxNestingDepth: 0,
+      duplicateBlockCount: 0,
+      narratorCommentCount: 0,
+      fixableIssueCount: 0,
+    },
+    engine: 'regex-fallback',
+  };
+}
 
-        // 4. AI-SLOP-001: Placeholder API keys & AI markers
-        const placeholderMatch = lineText.match(/(YOUR_API_KEY_HERE|YOUR_SECRET_KEY|INSERT_API_KEY|TODO:\s*Add error handling|TODO:\s*Implement this)/i);
-        if (placeholderMatch) {
-            issues.push({
-                id: `local-slop-001-${lineNum}`,
-                ruleId: 'AI-SLOP-001',
-                category: 'artifact',
-                severity: 'warning',
-                message: `Unresolved AI placeholder "${placeholderMatch[0]}"`,
-                explanation: 'AI models frequently leave placeholders in generated templates that are forgotten by developers.',
-                line: lineNum,
-                column: placeholderMatch.index ? placeholderMatch.index + 1 : 1,
-                endLine: lineNum,
-                endColumn: (placeholderMatch.index ? placeholderMatch.index : 0) + placeholderMatch[0].length,
-                remediationSuggestion: `Replace placeholder with your actual implementation or environment variable.`
-            });
-        }
+/**
+ * Backwards-compatible helper returning only the issue array.
+ */
+export function runLocalRules(
+  source: string,
+  fileName: string,
+  absolutePath?: string
+): LocalSlopIssue[] {
+  return runLocalAnalysis(source, fileName, absolutePath).issues;
+}
 
-        // 5. LOGIC-001: Nested ternary operator on single line
-        const questionMarks = (lineText.match(/\?/g) || []).length;
-        const colons = (lineText.match(/:/g) || []).length;
-        if (questionMarks >= 2 && colons >= 2 && !lineText.trim().startsWith('//')) {
-            issues.push({
-                id: `local-logic-001-${lineNum}`,
-                ruleId: 'LOGIC-001',
-                category: 'logic',
-                severity: 'info',
-                message: 'Nested ternary operator detected',
-                explanation: 'Nested ternaries reduce readability and are commonly produced by LLMs condensing conditionals.',
-                line: lineNum,
-                column: 1,
-                endLine: lineNum,
-                endColumn: lineText.length,
-                remediationSuggestion: 'Refactor into readable if/else statements or a dictionary mapping.'
-            });
-        }
-    });
+/**
+ * Apply deterministic TextEdits to source code in-memory.
+ */
+export function applyDeterministicFixes(
+  source: string,
+  issues: LocalSlopIssue[]
+): { updatedSource: string; appliedCount: number } {
+  const edits = issues.flatMap((i) => (i.fix ? [i.fix] : []));
+  return applyEditsToSource(source, edits);
+}
 
-    return issues;
+function runRegexFallback(source: string): LocalSlopIssue[] {
+  const issues: LocalSlopIssue[] = [];
+  const lines = source.split('\n');
+
+  lines.forEach((lineText, index) => {
+    const lineNum = index + 1;
+    const trimmed = lineText.trim();
+    if (trimmed.startsWith('//') || trimmed.startsWith('*')) return;
+
+    const consoleMatch = lineText.match(/\bconsole\.(log|warn|error|debug|info|trace)\s*\(/);
+    if (consoleMatch) {
+      const col = (consoleMatch.index ?? 0) + 1;
+      issues.push({
+        id: `local-artifact-001-${lineNum}`,
+        ruleId: 'ARTIFACT-001',
+        category: 'artifact',
+        severity: 'warning',
+        message: `console.${consoleMatch[1]}() left in code`,
+        explanation: 'Leftover debugging statements should be removed or replaced with a logger.',
+        line: lineNum,
+        column: col,
+        endLine: lineNum,
+        endColumn: col + consoleMatch[0].length,
+        remediationSuggestion: `Remove console.${consoleMatch[1]}() before shipping.`,
+      });
+    }
+
+    const placeholderMatch = lineText.match(
+      /(YOUR_API_KEY_HERE|YOUR_SECRET_KEY|INSERT_API_KEY|TODO:\s*Implement)/i
+    );
+    if (placeholderMatch) {
+      const col = (placeholderMatch.index ?? 0) + 1;
+      issues.push({
+        id: `local-artifact-003-${lineNum}`,
+        ruleId: 'ARTIFACT-003',
+        category: 'artifact',
+        severity: 'warning',
+        message: `Unresolved AI placeholder "${placeholderMatch[0]}"`,
+        explanation: 'AI models often leave template placeholders in generated files.',
+        line: lineNum,
+        column: col,
+        endLine: lineNum,
+        endColumn: col + placeholderMatch[0].length,
+        remediationSuggestion: 'Replace placeholder with real implementation or env var.',
+      });
+    }
+  });
+
+  return issues;
 }
