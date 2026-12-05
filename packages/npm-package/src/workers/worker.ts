@@ -2,22 +2,25 @@ import { parentPort } from 'node:worker_threads';
 import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import {
+  ExtractedImport,
+  FileMetrics,
+  FunctionFingerprint,
+  SlopIssue,
   WorkerBatchResult,
   WorkerInboundMessage,
   WorkerOutboundMessage,
-  SlopIssue,
 } from '@anti-slop/shared';
 import { parseSource } from '../ast/parser';
 import { buildLineMap } from '../ast/visitor';
 import { executeRules } from '../rules';
+import { extractFunctionFingerprints } from '../analysis/clone-detector';
+import { extractImportsFromAst } from '../analysis/import-audit';
+import { computeFileMetrics } from '../analysis/metrics';
 
 if (!parentPort) {
   throw new Error('anti-slop worker must be spawned via Node.js worker_threads');
 }
 
-/**
- * Handle incoming messages from the main thread worker pool.
- */
 parentPort.on('message', async (message: WorkerInboundMessage) => {
   if (!parentPort) return;
 
@@ -29,23 +32,20 @@ parentPort.on('message', async (message: WorkerInboundMessage) => {
     const { batchId, files } = message.payload;
     const startTime = performance.now();
     const issues: SlopIssue[] = [];
+    const fingerprints: FunctionFingerprint[] = [];
+    const imports: ExtractedImport[] = [];
+    const fileMetrics: FileMetrics[] = [];
     const errors: Array<{ file: string; message: string }> = [];
     let processedFiles = 0;
 
     try {
       for (const file of files) {
         try {
-          // 1. Read file contents from disk
           const source = await fs.promises.readFile(file.absolutePath, 'utf-8');
-
-          // 2. Parse source code into AST
           const parseResult = parseSource(source, file.absolutePath);
 
           if (parseResult.ast) {
-            // 3. Build line map for offset → line:column conversion
             const lineMap = buildLineMap(source);
-
-            // 4. Run all registered rules against the AST
             const fileIssues = executeRules(
               parseResult.ast,
               source,
@@ -54,6 +54,20 @@ parentPort.on('message', async (message: WorkerInboundMessage) => {
             );
 
             issues.push(...fileIssues);
+            fingerprints.push(
+              ...extractFunctionFingerprints(parseResult.ast, file.relativePath, lineMap)
+            );
+            imports.push(
+              ...extractImportsFromAst(
+                parseResult.ast,
+                file.relativePath,
+                file.absolutePath,
+                lineMap
+              )
+            );
+            fileMetrics.push(
+              computeFileMetrics(parseResult.ast, source, lineMap, fileIssues)
+            );
           } else if (parseResult.error) {
             errors.push({
               file: file.relativePath,
@@ -77,6 +91,9 @@ parentPort.on('message', async (message: WorkerInboundMessage) => {
         processedFiles,
         durationMs,
         issues,
+        fingerprints,
+        imports,
+        fileMetrics,
         errors,
       };
 
@@ -97,6 +114,5 @@ parentPort.on('message', async (message: WorkerInboundMessage) => {
   }
 });
 
-// Notify parent thread that worker is ready
 const readyMessage: WorkerOutboundMessage = { type: 'WORKER_READY' };
 parentPort.postMessage(readyMessage);

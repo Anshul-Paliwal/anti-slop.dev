@@ -205,6 +205,9 @@ export class WorkerPool {
     const { parseSource } = await import('../ast/parser.js');
     const { buildLineMap } = await import('../ast/visitor.js');
     const { executeRules } = await import('../rules/index.js');
+    const { extractFunctionFingerprints } = await import('../analysis/clone-detector.js');
+    const { extractImportsFromAst } = await import('../analysis/import-audit.js');
+    const { computeFileMetrics } = await import('../analysis/metrics.js');
 
     const results: WorkerBatchResult[] = [];
 
@@ -212,6 +215,9 @@ export class WorkerPool {
       const startTime = Date.now();
       const errors: Array<{ file: string; message: string }> = [];
       const issues: import('@anti-slop/shared').SlopIssue[] = [];
+      const fingerprints: import('@anti-slop/shared').FunctionFingerprint[] = [];
+      const imports: import('@anti-slop/shared').ExtractedImport[] = [];
+      const fileMetrics: import('@anti-slop/shared').FileMetrics[] = [];
       let processedFiles = 0;
 
       for (const file of batch.files) {
@@ -229,6 +235,20 @@ export class WorkerPool {
               lineMap
             );
             issues.push(...fileIssues);
+            fingerprints.push(
+              ...extractFunctionFingerprints(parseResult.ast, file.relativePath, lineMap)
+            );
+            imports.push(
+              ...extractImportsFromAst(
+                parseResult.ast,
+                file.relativePath,
+                file.absolutePath,
+                lineMap
+              )
+            );
+            fileMetrics.push(
+              computeFileMetrics(parseResult.ast, source, lineMap, fileIssues)
+            );
           } else if (parseResult.error) {
             errors.push({
               file: file.relativePath,
@@ -250,6 +270,9 @@ export class WorkerPool {
         processedFiles,
         durationMs: Date.now() - startTime,
         issues,
+        fingerprints,
+        imports,
+        fileMetrics,
         errors,
       });
     }

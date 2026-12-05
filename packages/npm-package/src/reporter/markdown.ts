@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SlopIssue } from '@anti-slop/shared';
+import type {
+  CodebaseMetrics,
+  SlopIssue,
+  SlopScoreBreakdown,
+} from '@anti-slop/shared';
 
-/**
- * Escape XML special characters in text content.
- */
 function escapeXml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -14,23 +15,14 @@ function escapeXml(text: string): string {
     .replace(/'/g, '&apos;');
 }
 
-/**
- * Serialize a single SlopIssue into an XML-tagged block for the markdown report.
- *
- * Produces the format expected by the VS Code extension:
- * ```xml
- * <slop-issue id="RULE-ID" file="path" line="N" severity="warning">
- *   <description>...</description>
- *   <suggested-action>...</suggested-action>
- * </slop-issue>
- * ```
- */
 function issueToXml(issue: SlopIssue): string {
   const attrs = [
     `id="${escapeXml(issue.ruleId)}"`,
     `file="${escapeXml(issue.location.file)}"`,
     `line="${issue.location.line}"`,
     `severity="${issue.severity}"`,
+    ...(issue.source ? [`source="${escapeXml(issue.source)}"`] : []),
+    ...(issue.fix ? [`fixable="true"`] : []),
   ].join(' ');
 
   const description = escapeXml(issue.message);
@@ -52,7 +44,9 @@ function issueToXml(issue: SlopIssue): string {
 export function generateMarkdownReport(
   issues: SlopIssue[],
   totalFiles: number,
-  durationMs: number
+  durationMs: number,
+  score?: SlopScoreBreakdown,
+  metrics?: CodebaseMetrics
 ): string {
   const timestamp = new Date().toISOString();
   const lines: string[] = [];
@@ -61,8 +55,25 @@ export function generateMarkdownReport(
   lines.push('');
   lines.push(`> Generated at ${timestamp}`);
   lines.push(`> Scanned **${totalFiles}** files in **${durationMs}ms**`);
+  if (score) {
+    lines.push(`> Deterministic Slop Index: **${score.slopIndex}/100** (Grade **${score.grade}**)`);
+  }
   lines.push(`> Found **${issues.length}** issue${issues.length !== 1 ? 's' : ''}`);
   lines.push('');
+
+  if (metrics) {
+    lines.push('## Quantitative Metrics');
+    lines.push('');
+    lines.push(`| Metric | Value |`);
+    lines.push(`|--------|-------|`);
+    lines.push(`| Functions Analyzed | ${metrics.functionCount} |`);
+    lines.push(`| Avg Cyclomatic Complexity | ${metrics.avgCyclomaticComplexity} |`);
+    lines.push(`| Max Nesting Depth | ${metrics.maxNestingDepth} |`);
+    lines.push(`| Cross-File Clones | ${metrics.duplicateBlockCount} |`);
+    lines.push(`| Narrator Comments | ${metrics.narratorCommentCount} |`);
+    lines.push(`| Deterministic Auto-Fixable | ${metrics.fixableIssueCount} |`);
+    lines.push('');
+  }
 
   if (issues.length === 0) {
     lines.push('✅ No slop issues detected. Your code looks clean!');
@@ -70,7 +81,6 @@ export function generateMarkdownReport(
     return lines.join('\n');
   }
 
-  // Group issues by severity for summary
   const errorCount = issues.filter((i) => i.severity === 'error').length;
   const warningCount = issues.filter((i) => i.severity === 'warning').length;
   const infoCount = issues.filter((i) => i.severity === 'info' || i.severity === 'hint').length;
@@ -88,7 +98,6 @@ export function generateMarkdownReport(
   lines.push('## Issues');
   lines.push('');
 
-  // Sort issues: errors first, then by file
   const sorted = [...issues].sort((a, b) => {
     if (a.severity === 'error' && b.severity !== 'error') return -1;
     if (a.severity !== 'error' && b.severity === 'error') return 1;
@@ -105,24 +114,17 @@ export function generateMarkdownReport(
   return lines.join('\n');
 }
 
-/**
- * Write the antislop-report.md to disk.
- *
- * @param issues     All detected SlopIssue objects
- * @param outputPath Destination file path (default: ./antislop-report.md)
- * @param totalFiles Number of files scanned
- * @param durationMs Scan duration in milliseconds
- */
 export function writeMarkdownReport(
   issues: SlopIssue[],
   outputPath: string = 'antislop-report.md',
   totalFiles: number = 0,
-  durationMs: number = 0
+  durationMs: number = 0,
+  score?: SlopScoreBreakdown,
+  metrics?: CodebaseMetrics
 ): string {
   const resolvedPath = path.resolve(process.cwd(), outputPath);
-  const content = generateMarkdownReport(issues, totalFiles, durationMs);
+  const content = generateMarkdownReport(issues, totalFiles, durationMs, score, metrics);
 
-  // Ensure parent directory exists
   const dir = path.dirname(resolvedPath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });

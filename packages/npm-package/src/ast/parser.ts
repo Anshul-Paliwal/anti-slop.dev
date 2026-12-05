@@ -1,19 +1,52 @@
-import { parseSync, type Module, type ParserConfig } from '@swc/core';
+import type { Module, ParserConfig } from '@swc/core';
+import fs from 'node:fs';
 import path from 'node:path';
 
-/**
- * Result of a source-to-AST parse attempt.
- */
 export interface ParseResult {
-  /** The parsed AST module, or null if parsing failed */
   ast: Module | null;
-  /** Parse error message, if parsing failed */
   error?: string;
 }
 
-/**
- * Resolve the SWC parser configuration based on file extension.
- */
+type SwcModule = {
+  parseSync: (src: string, options?: any) => Module;
+};
+
+let cachedSwc: SwcModule | null | undefined;
+
+function loadSwc(filePathHint?: string): SwcModule | null {
+  if (cachedSwc) return cachedSwc;
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    cachedSwc = require('@swc/core') as SwcModule;
+    return cachedSwc;
+  } catch {
+    // When running inside a bundled VSIX without native node_modules,
+    // attempt to resolve @swc/core from ancestor workspace node_modules.
+  }
+
+  if (filePathHint && path.isAbsolute(filePathHint)) {
+    let dir = path.dirname(filePathHint);
+    for (let depth = 0; depth < 8; depth++) {
+      const candidate = path.join(dir, 'node_modules', '@swc', 'core');
+      if (fs.existsSync(candidate)) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          cachedSwc = require(candidate) as SwcModule;
+          return cachedSwc;
+        } catch {
+          // try parent
+        }
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  return null;
+}
+
 function getParserConfig(filePath: string): ParserConfig {
   const ext = path.extname(filePath).toLowerCase();
 
@@ -39,17 +72,20 @@ function getParserConfig(filePath: string): ParserConfig {
 
 /**
  * Parse source code into an SWC AST Module.
- *
- * Returns a ParseResult with either the AST or an error message.
- * Never throws — syntax errors are captured gracefully.
- *
- * @param source   The source code string
- * @param filePath The file path (used to determine parser config)
+ * Never throws — syntax errors or missing native bindings are captured gracefully.
  */
 export function parseSource(source: string, filePath: string): ParseResult {
+  const swc = loadSwc(filePath);
+  if (!swc) {
+    return {
+      ast: null,
+      error: 'SWC parser binary (@swc/core) not found in runtime or workspace node_modules.',
+    };
+  }
+
   try {
     const config = getParserConfig(filePath);
-    const ast = parseSync(source, {
+    const ast = swc.parseSync(source, {
       ...config,
       comments: false,
       script: false,

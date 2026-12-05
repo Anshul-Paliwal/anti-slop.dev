@@ -1,45 +1,39 @@
 import pc from 'picocolors';
-import type { SlopIssue, SlopCategory, SlopSeverity } from '@anti-slop/shared';
+import type {
+  CodebaseMetrics,
+  SlopIssue,
+  SlopCategory,
+  SlopSeverity,
+  SlopScoreBreakdown,
+} from '@anti-slop/shared';
 
-/**
- * Human-readable category labels for terminal display.
- */
 const CATEGORY_LABELS: Record<SlopCategory, string> = {
   artifact: 'Artifact Debris',
   logic: 'Logic Bloat',
   security: 'Security Risk',
   'tailwind-css': 'Tailwind CSS',
   component: 'React Anti-Pattern',
+  architecture: 'Architecture Violation',
 };
 
-/**
- * Get the display label for a slop category.
- */
 function getCategoryLabel(category: SlopCategory): string {
   return CATEGORY_LABELS[category] || category;
 }
 
-/**
- * Render a colored left-border issue block to stdout.
- */
 function renderIssueBlock(issue: SlopIssue): string {
   const isError = issue.severity === 'error';
-  const icon = isError ? pc.red('✖') : pc.yellow('⚠');
-  const label = isError
-    ? pc.red(pc.bold(`[${getCategoryLabel(issue.category)}]`))
-    : pc.yellow(pc.bold(`[${getCategoryLabel(issue.category)}]`));
+  const isInfo = issue.severity === 'info' || issue.severity === 'hint';
+  const icon = isError ? pc.red('✖') : isInfo ? pc.cyan('ℹ') : pc.yellow('⚠');
+  const colorize = isError ? pc.red : isInfo ? pc.cyan : pc.yellow;
+  const label = colorize(pc.bold(`[${issue.ruleId} · ${getCategoryLabel(issue.category)}]`));
 
   const fileRef = `${issue.location.file}:${issue.location.line}`;
-  const coloredFileRef = isError
-    ? pc.red(fileRef)
-    : pc.yellow(fileRef);
-
-  // Colored left border using box-drawing characters
-  const borderColor = isError ? pc.red : pc.yellow;
-  const border = borderColor('│');
+  const coloredFileRef = colorize(fileRef);
+  const border = colorize('│');
+  const fixBadge = issue.fix ? pc.green(' [auto-fixable]') : '';
 
   const lines: string[] = [];
-  lines.push(`  ${border}  ${icon} ${label} ${coloredFileRef}`);
+  lines.push(`  ${border}  ${icon} ${label} ${coloredFileRef}${fixBadge}`);
   lines.push(`  ${border}  ${pc.dim(issue.message)}`);
 
   if (issue.remediationSuggestion) {
@@ -49,29 +43,44 @@ function renderIssueBlock(issue: SlopIssue): string {
   return lines.join('\n');
 }
 
+function formatGradeBadge(score: SlopScoreBreakdown): string {
+  const label = `Slop Index: ${score.slopIndex}/100 (Grade ${score.grade})`;
+  if (score.slopIndex <= 10) return pc.green(pc.bold(label));
+  if (score.slopIndex <= 45) return pc.yellow(pc.bold(label));
+  return pc.red(pc.bold(label));
+}
+
 /**
  * Render the full terminal scan report to stdout.
- *
- * Matches the target terminal UI design with colored issue blocks,
- * summary header, divider, and footer.
  */
 export function renderTerminalReport(
   issues: SlopIssue[],
   totalFiles: number,
-  durationMs: number
+  durationMs: number,
+  score?: SlopScoreBreakdown,
+  metrics?: CodebaseMetrics
 ): void {
   console.log('');
-  console.log(pc.bold(`Scanning ${totalFiles} files...`));
+  console.log(pc.bold(`Scanned ${totalFiles} files in ${durationMs}ms`));
+
+  if (score) {
+    console.log(`  ${formatGradeBadge(score)}`);
+  }
+  if (metrics) {
+    console.log(
+      pc.dim(
+        `  Functions: ${metrics.functionCount} · Avg Complexity: ${metrics.avgCyclomaticComplexity} · Max Depth: ${metrics.maxNestingDepth} · Clones: ${metrics.duplicateBlockCount} · Auto-fixable: ${metrics.fixableIssueCount}`
+      )
+    );
+  }
   console.log('');
 
   if (issues.length === 0) {
     console.log(pc.green(pc.bold('✔ No issues found — your code looks clean!')));
-    console.log(pc.dim(`Completed in ${durationMs}ms`));
     console.log('');
     return;
   }
 
-  // Sort: errors first, then warnings, then by file path
   const sorted = [...issues].sort((a, b) => {
     const severityOrder: Record<SlopSeverity, number> = {
       error: 0,
@@ -86,35 +95,34 @@ export function renderTerminalReport(
 
   const errorCount = issues.filter((i) => i.severity === 'error').length;
   const warningCount = issues.filter((i) => i.severity === 'warning').length;
+  const infoCount = issues.filter((i) => i.severity === 'info' || i.severity === 'hint').length;
 
-  // Summary line
   const summaryParts: string[] = [];
   if (errorCount > 0) summaryParts.push(pc.red(pc.bold(`${errorCount} error${errorCount !== 1 ? 's' : ''}`)));
   if (warningCount > 0) summaryParts.push(pc.yellow(pc.bold(`${warningCount} warning${warningCount !== 1 ? 's' : ''}`)));
+  if (infoCount > 0) summaryParts.push(pc.cyan(pc.bold(`${infoCount} info`)));
 
   console.log(
     pc.bold(`Found ${issues.length} issue${issues.length !== 1 ? 's' : ''} requiring attention:`) +
-    ` (${summaryParts.join(', ')})`
+      ` (${summaryParts.join(', ')})`
   );
   console.log('');
 
-  // Render each issue block
   for (const issue of sorted) {
     console.log(renderIssueBlock(issue));
     console.log('');
   }
 
-  // Divider
   console.log(pc.dim('────────────────────────────────────────────────────'));
   console.log('');
-
-  // Timing
   console.log(pc.dim(`Completed in ${durationMs}ms`));
 
-  // Footer hint
-  console.log('');
-  console.log(
-    `  Press ${pc.bold(pc.bgWhite(pc.black(' f ')))} to auto-fix with ${pc.bold('Pro')} ${pc.dim('(or use --fix)')}`
-  );
+  const fixableCount = issues.filter((i) => Boolean(i.fix)).length;
+  if (fixableCount > 0) {
+    console.log('');
+    console.log(
+      `  Run with ${pc.bold(pc.green('--fix'))} to deterministically resolve ${pc.bold(String(fixableCount))} issue${fixableCount !== 1 ? 's' : ''} locally (0 AI calls).`
+    );
+  }
   console.log('');
 }
