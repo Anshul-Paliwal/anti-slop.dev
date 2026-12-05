@@ -1,0 +1,62 @@
+name: AntiSlop PR Gate & Code Quality Infrastructure
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  antislop-quality-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: npm ci
+
+      - name: Build shared & core analysis CLI
+        run: npm run build
+
+      - name: Run core engine unit tests
+        run: npm test
+
+      - name: Build VS Code extension bundle
+        run: npm run build:vscode
+
+      - name: Run PR Quality Gate & Post Sticky GitHub PR Comment
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node packages/npm-package/dist/cli.js pr . \
+            --base "origin/${{ github.base_ref }}" \
+            --head HEAD \
+            --repo "${{ github.repository }}" \
+            --pr "${{ github.event.pull_request.number }}" \
+            --post-comment
+
+      - name: Run AntiSlop deterministic SARIF scan on packages
+        run: node packages/npm-package/dist/cli.js scan ./packages --format sarif --output antislop.sarif
+
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: antislop.sarif

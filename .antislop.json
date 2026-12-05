@@ -1,0 +1,43 @@
+{
+  "ignore": [
+    "**/tests/fixtures/**",
+    "**/antislop-report.md"
+  ],
+  "gate": {
+    "maxSlopIndex": 55,
+    "maxNewErrors": 0,
+    "maxNewClones": 0,
+    "maxArchitectureViolations": 0,
+    "failOnSecurity": true,
+    "maxMaintenanceHours": 8
+  },
+  "architecture": {
+    "detectCircularDependencies": true,
+    "boundaries": [
+      {
+        "name": "shared-layer-isolation",
+        "from": "packages/shared/src/**",
+        "disallowImportFrom": [
+          "packages/npm-package",
+          "@anti-slop/npm-package",
+          "frontend",
+          "vscode-extension"
+        ],
+        "message": "Shared contracts must remain independent of engine, extension, and frontend layers."
+      },
+      {
+        "name": "frontend-ui-isolation",
+        "from": "frontend/src/components/**",
+        "disallowImportFrom": [
+          "frontend/src/app/api",
+          "frontend/src/lib/scan-store"
+        ],
+        "message": "Presentational UI components must not import backend API route handlers or storage internals directly."
+      }
+    ]
+  },
+  "verifyCommands": [
+    "npm run build",
+    "npm test"
+  ]
+}
