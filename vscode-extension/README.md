@@ -1,54 +1,85 @@
 # Anti-Slop VS Code Extension
 
-🔍 Analyze your codebase for "vibe-coded" patterns using AI. Identify AI-generated code that lacks human engineering judgment.
+Deterministic SWC AST code quality analyzer and optional BYOK Gemini refactoring assistant for VS Code.
 
 ## Features
 
-### 🤖 AI-Powered Code Analysis & Gemini Free Tier Support
-- Uses **Gemini 3.8 Flash** (or `gemini-3.8-pro`, `gemini-3.0-flash`, `gemini-2.5-flash`) to detect vibe-coded patterns.
-- **100% Free Tier Ready (Google AI Studio BYOK)**:
-  - Built-in one-click link to generate a free Gemini API key: [Google AI Studio](https://aistudio.google.com/app/apikey).
-  - Secure credential storage using VS Code's native Secret Storage (no plain-text settings leakage).
-  - Instant API key testing & validation (`Anti-Slop: Test Gemini API Key`).
-  - **Free Tier Quota Optimization**:
-    - **Unified Single-Call Scan**: Analyzes all slop categories (ChatGPT, Claude, Copilot, Security, UI, Architecture) in **1 single API call** rather than 6 separate requests, conserving 85% of your 15 RPM free quota!
-    - **Adaptive Rate-Limiting & Exponential Backoff**: Automatically catches HTTP 429 / `RESOURCE_EXHAUSTED` and safely pauses before retrying.
-    - **Workspace Pacing**: Automatically paces workspace scans (4s delay) to stay safely beneath the 15 RPM ceiling.
-- **Hybrid Static + AI Detection**:
-  - Runs zero-cost, instant AST & regex heuristics (console statements, debuggers, empty catch blocks, placeholder tokens) locally.
-  - Can function even without an API key or when offline!
-- **In-Editor Inline Diagnostics**:
-  - Displays squiggly lines and Problem panel entries pointing directly to slop lines with actionable human fixes.
-- **Activity Bar Sidebar**:
-  - Explore findings file-by-file in the **Analysis Results** view.
-  - Jump directly to flagged code with a single click.
+- **Offline Deterministic AST Analysis**: Runs `@anti-slop/npm-package` locally using `@swc/core` with zero API calls (`Fast Local AST Scan (Offline)`), detecting artifact, logic, security, React, Tailwind CSS, and import issues along with a 0-100 Slop Index. Falls back to lightweight regex checks for non-JS/TS files or isolated workspaces without `@swc/core`.
+- **Deterministic Quick Fixes**: Automatically removes or repairs safe deterministic findings (`Fix Deterministic Issues (0 AI calls)`) and provides inline Quick Fix code actions in TypeScript/JavaScript editors.
+- **BYOK Gemini Semantic Scans & Verified Refactoring**:
+  - Uses `@google/genai` with a user-supplied Gemini API key stored in VS Code `SecretStorage` (never written to plain-text settings).
+  - Supports single-request unified scans (`Quick Slop Scan (Free Tier Unified)`) to conserve Gemini Free Tier RPM quota, plus model-specific skill scans and adaptive rate-limit fallback.
+  - Validates AI-suggested refactors (`Verified AI Refactor Preview`) with the deterministic SWC AST analyzer before opening a diff view.
+- **Inline Diagnostics & Sidebar Views**: Surfaces findings in the VS Code Problems panel, editor squiggles, Activity Bar tree views (**Analysis Results** and **Pipelines**), and an interactive HTML report webview.
 
 ## Getting Started
 
-### 1. Install & Build
+### 1. Build from Source
+
+From the monorepo root:
+
 ```bash
-cd vscode-extension
 npm install
+npm run build
+npm run build:vscode
+```
+
+Or inside `vscode-extension/`:
+
+```bash
 npm run compile
 ```
 
-### 2. Configure Your Free Gemini API Key
-1. Open the VS Code Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`).
-2. Run: **Anti-Slop: Configure Gemini API Key**
-3. Select **Get Free Gemini API Key** (opens [Google AI Studio](https://aistudio.google.com/app/apikey)) to generate your key, or choose **Enter Gemini API Key** to paste it.
-4. Run **Anti-Slop: Test Gemini API Key** to confirm your key is validated and ready!
+### 2. Run Locally (Extension Development Host)
 
-### 3. Start Analyzing
-- **Quick Slop Scan (Free Tier Unified)**: `Ctrl+Shift+P` → `Anti-Slop: Quick Slop Scan (Free Tier Unified)`
-- **Analyze Current File**: `Ctrl+Shift+P` → `Anti-Slop: Analyze Current File`
-- **Analyze with All Skills**: `Ctrl+Shift+P` → `Anti-Slop: Analyze with All Skills`
-- **Analyze Entire Workspace**: `Ctrl+Shift+P` → `Anti-Slop: Analyze Entire Workspace`
-- **Show Analysis Report**: `Ctrl+Shift+P` → `Anti-Slop: Show Analysis Report`
-- **Clear Results & Diagnostics**: `Ctrl+Shift+P` → `Anti-Slop: Clear Results & Diagnostics`
+- Open the `anti-slop.dev` repository in VS Code and press `F5` (`Run Anti-Slop Extension` in `.vscode/launch.json`), or
+- Launch from a terminal with an isolated profile:
+
+```bash
+code --extensionDevelopmentPath=/path/to/anti-slop.dev/vscode-extension --user-data-dir=/tmp/vscode-antislop-dev --new-window /path/to/target-workspace
+```
+
+### 3. Package and Install VSIX
+
+```bash
+cd vscode-extension
+npx @vscode/vsce package
+code --install-extension anti-slop-vscode-0.0.1.vsix
+```
+
+### 4. Configure Gemini API Key (Optional, for AI Commands)
+
+Offline AST scanning and deterministic fixes work immediately with no key. To enable Gemini commands:
+
+1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`).
+2. Run **Anti-Slop: Configure Gemini API Key**.
+3. Choose **Get Free Gemini API Key** (opens Google AI Studio) or **Enter Gemini API Key** to save your key in VS Code `SecretStorage`.
+4. Run **Anti-Slop: Test Gemini API Key** to verify connectivity.
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `Anti-Slop: Fast Local AST Scan (Offline)` | Run deterministic SWC AST scan on the active file (0 API calls) |
+| `Anti-Slop: Fix Deterministic Issues (0 AI calls)` | Apply deterministic span-based fixes to the active file |
+| `Anti-Slop: Verified AI Refactor Preview` | Generate an AST-verified Gemini refactor diff for the active file |
+| `Anti-Slop: Quick Slop Scan (Free Tier Unified)` | Single-call unified Gemini scan combined with local AST rules |
+| `Anti-Slop: Analyze Current File` | Analyze the active editor document |
+| `Anti-Slop: Analyze with All Skills` | Run all individual semantic detection skills on the active file |
+| `Anti-Slop: Select Skills and Analyze` | Pick specific detection skills to run |
+| `Anti-Slop: Analyze by Category` | Filter semantic scan by category |
+| `Anti-Slop: List Available Skills` | Display available detection skills |
+| `Anti-Slop: Analyze Entire Workspace` | Scan workspace files with Free Tier rate-limit pacing |
+| `Anti-Slop: Show Analysis Report` | Open the HTML analysis dashboard webview |
+| `Anti-Slop: Clear Results & Diagnostics` | Reset stored findings and editor diagnostics |
+| `Anti-Slop: Create Analysis Pipeline` | Save custom glob-based scan pipelines |
+| `Anti-Slop: Configure Gemini API Key` | Manage your Gemini API key in SecretStorage |
+| `Anti-Slop: Get Free Gemini API Key (Google AI Studio)` | Open Google AI Studio to create a key |
+| `Anti-Slop: Test Gemini API Key` | Validate your stored Gemini API key |
 
 ## Configuration
 
-Access settings via `File > Preferences > Settings` → Search "Anti-Slop"
+Settings under the `antiSlop` namespace (`File > Preferences > Settings` -> search `Anti-Slop`):
 
 ```json
 {
@@ -61,87 +92,38 @@ Access settings via `File > Preferences > Settings` → Search "Anti-Slop"
 }
 ```
 
+### Supported Gemini Models
+
+- **Free Tier**: `gemini-3.8-flash` (default), `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3-flash-preview`, `gemini-3.1-flash-lite`
+- **Paid Tier**: `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`
+
 ### Settings Reference
 
 | Setting | Description | Default |
-|---------|-------------|---------|
-| `model` | Gemini model (`gemini-3.8-flash`, `gemini-3.8-pro`, `gemini-3.0-flash`, `gemini-2.5-flash`) | `"gemini-3.8-flash"` |
-| `useUnifiedScan` | Single-prompt scan to conserve Gemini Free Tier 15 RPM quota | `true` |
-| `enableInlineDiagnostics` | Show squiggles and findings in VS Code Problems panel | `true` |
-| `enableLocalHeuristics` | Run local AST heuristic checks with 0 API calls | `true` |
-| `analysisThreshold` | Score threshold for warnings (0-1) | `0.7` |
-| `autoAnalyzeOnSave` | Auto-analyze files on save | `false` |
-| `excludePatterns` | Glob patterns to exclude from workspace scans | `["**/node_modules/**", ...]` |
+| --- | --- | --- |
+| `antiSlop.geminiApiKey` | Fallback API key setting (prefer `Configure Gemini API Key` for SecretStorage) | `""` |
+| `antiSlop.model` | Gemini model ID for semantic analysis and refactoring | `"gemini-3.8-flash"` |
+| `antiSlop.useUnifiedScan` | Combine skills into a single request to reduce RPM usage | `true` |
+| `antiSlop.analysisThreshold` | Confidence threshold (`0` to `1`) for flagging patterns | `0.7` |
+| `antiSlop.enableInlineDiagnostics` | Show findings in the editor and Problems panel | `true` |
+| `antiSlop.enableLocalHeuristics` | Run local SWC AST checks alongside or without AI scans | `true` |
+| `antiSlop.autoAnalyzeOnSave` | Automatically run offline AST scan on file save | `false` |
+| `antiSlop.excludePatterns` | Glob patterns excluded from workspace scans | `["**/node_modules/**", "**/dist/**", "**/build/**", "**/.git/**"]` |
 
-## Commands
+## Development Scripts
 
-| Command | Description |
-|---------|-------------|
-| `Anti-Slop: Configure Gemini API Key` | Interactive API key management menu |
-| `Anti-Slop: Get Free Gemini API Key` | Open Google AI Studio to obtain free key |
-| `Anti-Slop: Test Gemini API Key` | Test API key connection and quota |
-| `Anti-Slop: Quick Slop Scan (Free Tier Unified)` | 1-call comprehensive scan |
-| `Anti-Slop: Analyze Current File` | Analyze active editor document |
-| `Anti-Slop: Analyze with All Skills` | Run individual model-specific skills |
-| `Anti-Slop: Select Skills and Analyze` | Pick specific skills to run |
-| `Anti-Slop: Analyze by Category` | Scan for specific category (AI Slop, Security, etc.) |
-| `Anti-Slop: List Available Skills` | View catalog of detection skills |
-| `Anti-Slop: Analyze Entire Workspace` | Scan all code files with Free-Tier pacing |
-| `Anti-Slop: Clear Results & Diagnostics` | Reset findings and editor squiggles |
-| `Anti-Slop: Show Analysis Report` | Open interactive visual dashboard |
-| `Anti-Slop: Create Analysis Pipeline` | Save custom scan pipelines |
-
-## Supported Languages
-
-- TypeScript/JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`)
-- Python (`.py`)
-- Java (`.java`)
-- C/C++ (`.c`, `.cpp`)
-- Go (`.go`)
-- Rust (`.rs`)
-
-## Understanding Scores
-
-- **0-40%** (Low) - Clean code with minimal vibe patterns
-- **40-70%** (Medium) - Some patterns detected, review suggested
-- **70-100%** (High) - Strong indicators of AI generation, refactoring recommended
-
-## Example Pipeline
-
-Create a pipeline for daily frontend analysis:
-
-1. Run: `Anti-Slop: Create Analysis Pipeline`
-2. Name: "Daily Frontend Analysis"
-3. Patterns: `src/**/*.tsx, components/**/*.tsx`
-
-## Development
-
-### Build
 ```bash
-npm run compile
-```
-
-### Watch Mode
-```bash
-npm run watch
-```
-
-### Package
-```bash
-npm run package
+npm run compile   # Bundle src/extension.ts -> dist/extension.js via esbuild
+npm run watch     # Rebuild automatically on source changes
+npm run package   # Build production bundle
 ```
 
 ## Privacy & Security
 
-- Your API key is stored locally in VS Code settings
-- Code is sent to Google's Gemini API for analysis
-- No data is stored on external servers
-- Rate limiting applied to avoid quota exhaustion
+- Local AST scans and deterministic fixes execute completely offline with zero external requests.
+- API keys entered via **Configure Gemini API Key** are encrypted by VS Code `SecretStorage`.
+- When running AI-powered commands, the active file's source is sent directly to the Google Gemini API using your own API key.
 
 ## License
 
 MIT
-
-## Contributing
-
-Found a bug or have a feature request? Open an issue on GitHub!

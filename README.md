@@ -1,177 +1,175 @@
 # AntiSlop.dev
 
-> **AI Slop Detection & Auto-Remediation Platform for Vibe-Coded Codebases**
+> **The Code Quality Infrastructure Layer for AI-Generated Software**
 
-[![npm](https://img.shields.io/badge/npm-coming%20soon-lightgrey?logo=npm)](#quickstart)
-[![VS Code](https://img.shields.io/badge/VS%20Code-extension%20in%20development-lightgrey?logo=visual-studio-code)](#architecture-layers-breakdown)
-[![CI](https://img.shields.io/badge/CI-configure%20your%20workflow-lightgrey)](#contributing)
-[![License](https://img.shields.io/badge/license-not%20yet%20specified-lightgrey)](#license)
+[![npm](https://img.shields.io/badge/npm-v0.1.0-blue?logo=npm)](#quickstart)
+[![VS Code](https://img.shields.io/badge/VS%20Code-v0.0.1-blue?logo=visual-studio-code)](#layer-2-developer-ui)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-blue)](#cicd-quality-gates)
+[![License](https://img.shields.io/badge/license-all%20rights%20reserved-lightgrey)](#license)
 
-AntiSlop.dev helps developers detect, understand, and remediate quality problems introduced during fast-paced AI-assisted development. It combines local AST analysis, VS Code diagnostics, an agentic auto-fix workflow, and a cloud platform for authentication, billing, and team insights.
+AntiSlop.dev prevents AI-generated technical debt from entering production. Sitting between AI coding agents (Cursor, Claude Code, GitHub Copilot) and merge to main, it combines deterministic SWC AST analysis, cross-file clone and architecture boundary enforcement, PR git-diff AI debt attribution with quantified maintenance impact, CI/CD quality gates, and verified auto-remediation.
 
 ## Problem Statement & Mission
 
-AI-assisted development, or **vibe coding**, makes it possible to move from an idea to a working feature in minutes. That speed can also leave behind duplicated code, insecure defaults, unnecessary abstractions, and hard-to-review control flow.
+AI-assisted development makes it possible to move from an idea to a working feature in minutes. That speed can also leave behind duplicated code, insecure defaults, broken or unused imports, and hard-to-review control flow.
 
-We call this **AI slop**: redundant, insecure, convoluted, or unfinished code patterns that commonly accumulate when agents such as Cursor, GitHub Copilot, or Cline generate and revise code rapidly. AI slop is not defined by authorship. It is defined by the maintenance, security, and review burden the resulting code creates.
+We call this **AI slop**: redundant, insecure, convoluted, or unfinished code patterns that accumulate when coding agents generate and revise code rapidly. AI slop is defined not by authorship, but by the maintenance, security, and review burden the resulting code creates.
 
-GitClear's analysis of 211 million lines of code reported that the share of refactored code fell from approximately 25% in 2021 to less than 10% in 2024, while code clones grew eightfold. AntiSlop.dev's mission is to make quality feedback part of the coding loop, with a target of less than 5% false positives and sub-five-second analysis for a 1,000-file local workspace.
+GitClear's analysis of 211 million lines of code reported that the share of refactored code fell from approximately 25% in 2021 to less than 10% in 2024, while code clones grew eightfold. AntiSlop.dev keeps quality feedback inside the coding and PR loop with deterministic AST rules, fast local scans, and automated verification.
 
 ## Slop Detection Taxonomy
 
-| Category | Detection focus | Representative findings |
+| Category | Rule IDs | Detection Focus |
 | --- | --- | --- |
-| **Artifact slop** | Leftover implementation and generated artifacts | `console.log` statements, unused or hallucinated imports, dead commented code, duplicate helpers |
-| **Logic slop** | Redundant or unnecessarily complex behavior | Overly complex expressions, deeply nested ternaries, redundant null checks, duplicated branches |
-| **Security slop** | Unsafe code and insecure defaults | Hardcoded secrets, unsafe `eval()` calls, weak pseudorandom generation, unsafe input handling |
-| **Tailwind / CSS slop** | Conflicting or ineffective utility composition | Conflicts such as `flex inline-block`, duplicate utilities, ineffective class combinations |
-| **Component slop** | React and Vue rendering inefficiency | Avoidable re-renders, prop drilling, missing hook dependencies, unnecessary `useMemo` or `useCallback` patterns, excessive wrapper elements |
+| **Artifact slop** | `ARTIFACT-001` to `ARTIFACT-006` | `console.*` calls, `debugger` statements, AI placeholder stubs (`YOUR_API_KEY_HERE`, `TODO: Implement`), broken/undeclared imports, structural cross-file AST clones, unused imports |
+| **Logic slop** | `LOGIC-001` to `LOGIC-005` | Nested ternaries, empty `catch` blocks, unreachable statements, high cyclomatic complexity functions, narrator comments |
+| **Security slop** | `SECURITY-001` to `SECURITY-004` | Hardcoded secrets and high-entropy strings, `eval()`/`new Function()`/string timers, DOM XSS sinks (`dangerouslySetInnerHTML`, `innerHTML`), interpolated `exec`/SQL and `Math.random()` |
+| **Tailwind / CSS slop** | `TAILWIND-001`, `TAILWIND-002` | Conflicting utility classes (such as `flex` + `inline-block`), duplicate utility classes |
+| **Component slop** | `REACT-001` to `REACT-004` | Inline object/array literals in JSX props, missing `.map()` `key`, array index as `key`, `useEffect` state setter without dependency array |
+| **Architecture slop** | `ARCH-001`, `ARCH-002` | Circular module dependencies, layer boundary import violations configured in `.antislop.json` |
 
-Every finding should carry a stable rule ID, category, severity, source location, explanation, and remediation metadata. An automated fix is a reviewable proposal, not a substitute for security review.
+Every finding carries a stable rule ID, category, severity, source location, explanation, and remediation suggestion. Automated fixes are deterministic or diff-verified proposals, not a substitute for security review.
 
 ## Monorepo File Directory Layout
 
 ```text
 anti-slop.dev/
+├── .antislop.json                      # Quality gate thresholds, architecture boundaries, verifyCommands
+├── .github/workflows/antislop.yml      # GitHub Actions PR gate and SARIF upload workflow
 ├── .gitignore
-├── package.json               # Monorepo root package configuration
+├── package.json                        # Monorepo root workspace configuration
 ├── package-lock.json
 ├── README.md
-├── frontend/                  # Layer 4: Next.js App Router, Supabase, and Stripe
-├── packages/                  # Layer 1: core static-analysis workspace
-│   ├── npm-package/           # npx antislop CLI, Oxc/SWC parser, rules, and PostCSS
-│   └── shared/                # Shared TypeScript types, constants, and issue interfaces
-└── vscode-extension/          # Layers 2 and 3: editor UI and Gemini auto-fix agent
+├── frontend/                           # Layer 4: Next.js App Router dashboard & /api/scans ingestion
+│   └── src/app/api/scans/route.ts      # REST endpoint for CLI/CI scan uploads and dashboard aggregation
+├── packages/                           # Layer 1: core static-analysis workspace
+│   ├── npm-package/                    # antislop CLI, SWC parser, rules, cross-file analysis, autofix, reporters
+│   │   ├── src/analysis/               # architecture, clone-detector, gate, git-diff, import-audit, metrics
+│   │   ├── src/config/                 # .antislop.json config loader
+│   │   ├── src/fixer/                  # span-based deterministic autofix and verification rollback
+│   │   ├── src/reporter/               # terminal, markdown, json, sarif, github-pr, upload
+│   │   └── tests/                      # Vitest test suites
+│   └── shared/                         # Shared TypeScript types, issue contracts, and gate interfaces
+└── vscode-extension/                   # Layers 2 and 3: editor UI, AST quick fixes, and Gemini refactoring
+    ├── README.md
+    └── src/
+        ├── extension.ts                # Commands, diagnostics, pipelines, and workspace orchestration
+        ├── local-rules.ts              # In-editor SWC AST analysis + regex fallback bridge
+        ├── code-actions.ts             # Deterministic Quick Fix code action provider
+        ├── gemini-client.ts            # BYOK Gemini client with rate-limit fallback
+        ├── models.ts                   # Supported Gemini model capability matrix
+        ├── skills/                     # Unified and model-specific semantic detection skills
+        ├── tree-provider.ts            # Activity Bar tree views for results and pipelines
+        └── webview-templates.ts        # HTML report dashboard webview templates
 ```
 
 ## Architecture Layers Breakdown
 
-AntiSlop.dev keeps detection independent from presentation, remediation, and account infrastructure. That separation allows the core scan to remain local and useful without a cloud account.
+AntiSlop.dev keeps static detection independent from presentation, remediation, and dashboard storage so local scans work offline without a cloud account.
 
 ### Layer 1: Core Analysis Engine
 
 **Locations:** `packages/npm-package/` and `packages/shared/`
 
-- Parses JavaScript, TypeScript, JSX, TSX, and CSS.
-- Uses Oxc/SWC AST parsing, PostCSS Tailwind analysis, `fast-glob`, and Node.js `worker_threads`.
-- Runs deterministic AST visitors for known heuristics.
-- Produces machine-readable `antislop-report.md` findings using `<slop-issue>` XML tags.
-- Publishes shared finding types, constants, severities, and interfaces for other layers.
+- Parses JavaScript, TypeScript, JSX, and TSX via `@swc/core` across Node.js `worker_threads` (with inline fallback).
+- Evaluates deterministic AST rules, cross-file structural clone hashing (normalized subtree SHA-256), import auditing (with `tsconfig.json` `paths` resolution), circular dependencies, and layer boundary checks.
+- Scopes findings to `git diff` lines, attributes AI-authored commits via commit trailers/patterns, and estimates maintenance debt hours.
+- Applies non-overlapping deterministic `--fix` edits and supports `--verify` rollback using `verifyCommands` from `.antislop.json`.
+- Outputs Terminal, Markdown (`<slop-issue>` XML), JSON, SARIF v2.1.0, and sticky GitHub PR comments.
 
 ### Layer 2: Developer UI
 
 **Location:** `vscode-extension/`
 
-The VS Code extension consumes engine findings and presents inline diagnostics, editor squiggles, and a sidebar tree view. It owns editor lifecycle and navigation while keeping rule logic in the analysis engine.
+The VS Code extension runs `@anti-slop/npm-package` locally inside the editor to display inline diagnostics, deterministic Quick Fix code actions, an Activity Bar tree view, and an HTML analysis report webview. See [vscode-extension/README.md](vscode-extension/README.md) for extension commands and setup.
 
 ### Layer 3: Agentic Remediation Engine
 
 **Location:** `vscode-extension/`
 
-The Pro remediation workflow combines the Gemini API, repository-specific Agent Skills (`SKILL.md`), Isomorphic-Git or `child_process`, Prettier, and ESLint. It applies a proposed change on an isolated disposable Git branch, validates formatting and linting, then presents a side-by-side diff for review.
+The optional BYOK Gemini workflow uses `@google/genai` with model-specific and unified detection skills, automatic model fallback on quota limits, and closed-loop AST verification (`Verified AI Refactor Preview`) before presenting a side-by-side diff for developer review.
 
 ### Layer 4: Cloud Platform
 
 **Location:** `frontend/`
 
-The platform provides the dashboard, API routes, Supabase authentication and PostgreSQL-backed data, and Stripe subscription billing. Cloud services manage product state and entitlements; local source analysis remains local by default.
+The Next.js App Router application provides the overview dashboard (`frontend/src/app/dashboard/page.tsx`) and `/api/scans` route (`frontend/src/app/api/scans/route.ts`) to ingest CLI/CI scan telemetry via `--upload`, track Slop Index trends, AI debt attribution, and gate pass rates across projects.
 
-## Detection Stages Breakdown
+## Detection Stages & Tooling Matrix
 
-### Stage 1: Workspace Discovery
+| Stage | Step | Tool | Output |
+| --- | --- | --- | --- |
+| 1 | File discovery | `fast-glob`, `ignore` | Filtered source file list |
+| 1 | Parallel scheduling | Node.js `worker_threads` | Concurrent AST analysis batches |
+| 2 | JS/TS/JSX/TSX parsing | `@swc/core` | AST with UTF-8 to UTF-16 line/column mapping |
+| 3 | Deterministic rules | SWC AST visitors | Issues across artifact, logic, security, React, Tailwind |
+| 4 | Cross-file & PR analysis | SHA-256 clone hash, import audit, `git diff` | `ARTIFACT-004`/`005`, `ARCH-001`/`002`, AI attribution, Slop Index (`0-100`) |
+| 5 | Deterministic auto-fix | Span-based editor + `verifyCommands` | Applied fixes or automatic rollback on verification failure |
+| 5 | Reporting & gates | Terminal, Markdown, JSON, SARIF, GitHub PR | Reports, PR comments, CI pass/fail exit codes |
+| Platform | Dashboard & ingestion | Next.js App Router (`/api/scans`) | Live scan telemetry and historical trend tracking |
 
-`fast-glob` discovers supported files, applies ignore rules, and distributes work across Node.js `worker_threads`.
+## CI/CD Quality Gates
 
-### Stage 2: AST and Token Parsing
+Configure thresholds, architecture boundaries, ignore patterns, and post-fix verification commands in `.antislop.json`:
 
-Oxc/SWC parses JavaScript and TypeScript syntax while PostCSS parses CSS and utility-class content. Source locations are preserved so findings can map back to editor ranges.
+- `gate.maxSlopIndex`, `gate.maxNewErrors`, `gate.maxNewClones`, `gate.maxArchitectureViolations`, `gate.failOnSecurity`, `gate.maxMaintenanceHours`
+- `architecture.detectCircularDependencies` and `architecture.boundaries`
+- `verifyCommands` (e.g., `npm run build`, `npm test`)
 
-### Stage 3: Hybrid Detection Engine
-
-The engine combines deterministic AST visitors for known patterns with optional Gemini-powered semantic evaluation for novel or complex smells. Deterministic rules provide repeatability; semantic evaluation expands coverage where syntax alone is insufficient.
-
-### Stage 4: Machine-Readable Reporting
-
-Findings are normalized into `antislop-report.md`, with each issue represented by `<slop-issue>` XML tags. The same finding model can drive CLI output and VS Code squiggles.
-
-### Stage 5: Agentic Auto-Fix
-
-For an approved finding, the Pro agent creates or uses a temporary Git branch, applies a patch, runs ESLint and Prettier validation, and returns a reviewable diff without mutating the developer's active branch.
-
-## Tooling & Tech Stack Matrix
-
-| Stage | Step | Tool | Input | Output |
-| --- | --- | --- | --- | --- |
-| 1 | File discovery | `fast-glob` | Workspace path and ignore rules | Supported file list |
-| 1 | Parallel scheduling | Node.js `worker_threads` | File batches | Concurrent analysis jobs |
-| 2 | JS/TS parsing | Oxc / SWC | JS, TS, JSX, and TSX source | AST with source locations |
-| 2 | CSS parsing | PostCSS | CSS and utility-class content | CSS/token model |
-| 3 | Known-pattern detection | TypeScript AST visitors | ASTs and CSS model | Deterministic findings |
-| 3 | Semantic evaluation | Gemini API + Agent Skills | Selected code context | Candidate semantic findings |
-| 4 | Serialization | Core report writer | Normalized findings | `antislop-report.md` and `<slop-issue>` tags |
-| 4 | Editor presentation | VS Code Diagnostics API | Finding locations and severity | Squiggles and sidebar items |
-| 5 | Patch and validation | Isomorphic-Git, ESLint, Prettier | Finding and isolated branch | Validated patch and Git diff |
-| Platform | Identity and billing | Next.js, Supabase, Stripe | User, plan, and subscription events | Dashboard state and entitlements |
-
-## User Tier Matrix
-
-| Capability | Free (Community) | Pro (Individual) | Team |
-| --- | ---: | ---: | ---: |
-| Local AST scans | Unlimited | Unlimited | Unlimited |
-| `antislop-report.md` generation | Yes | Yes | Yes |
-| VS Code diagnostics | Yes | Yes | Yes |
-| Gemini agentic auto-fix | No | Yes | Yes |
-| Agent Skills and Git branch safety | No | Yes | Yes |
-| CI/CD integration | No | No | Yes |
-| Custom enterprise rule packs | No | No | Yes |
-| Manager analytics dashboard | No | No | Yes |
+The included workflow at `.github/workflows/antislop.yml` runs on push and pull requests to build the packages, execute unit tests, compile the VS Code extension, enforce `antislop pr` with sticky PR comments, and upload `antislop.sarif` to GitHub Code Scanning.
 
 ## Quickstart
 
 ### Prerequisites
 
-- Node.js 18 or newer
+- Node.js 18 or newer (CI uses Node.js 22)
 - npm 9 or newer
-- Git for branch-isolated remediation
+- Git for diff-aware PR checks and branch operations
 
-### Scan a project
-
-Run a local scan without uploading source code:
-
-```bash
-npx antislop scan ./src --output antislop-report.md
-```
-
-Pin a version for reproducible CI runs:
-
-```bash
-npx antislop@<version> scan ./src --output antislop-report.md
-```
-
-### Develop the monorepo
+### Develop the Monorepo
 
 ```bash
 git clone <repository-url>
 cd anti-slop.dev
 npm install
-npm run build -w @anti-slop/npm-package
-npm run dev:frontend
+npm run build
+npm test
 npm run build:vscode
+npm run dev:frontend
 ```
 
-The repository uses npm workspaces. The current workspace package and frontend are under active implementation; verify package scripts before depending on a command in automation. Configure Gemini, Supabase, and Stripe credentials through environment variables or your deployment secret manager. Never commit API keys, Supabase service-role keys, webhook secrets, or generated credentials.
+### CLI Commands
+
+After building (`npm run build`), run the CLI via `node packages/npm-package/dist/cli.js` (or `antislop` when linked):
+
+```bash
+# Run local deterministic scan with terminal + markdown output
+node packages/npm-package/dist/cli.js scan ./packages --output antislop-report.md
+
+# Emit SARIF v2.1.0 or JSON reports
+node packages/npm-package/dist/cli.js scan ./packages --format sarif --output antislop.sarif
+node packages/npm-package/dist/cli.js scan ./packages --format json --output antislop.json
+
+# Apply deterministic fixes and verify with .antislop.json verifyCommands (rolls back on failure)
+node packages/npm-package/dist/cli.js scan ./src --fix --verify
+
+# Run diff-aware PR analysis and generate GitHub PR markdown comment
+node packages/npm-package/dist/cli.js pr . --base origin/master --head HEAD --format github-pr
+
+# Enforce CI/CD quality gates and optionally upload telemetry to local Next.js dashboard
+node packages/npm-package/dist/cli.js gate . --upload http://localhost:3000/api/scans --project anti-slop
+```
 
 ## Privacy & Security Warranties
 
-- **Local by default:** Free scans parse source files locally and generate the report on the developer's machine. Source is not sent to the cloud platform merely to perform an AST scan.
-- **Explicit AI boundary:** Gemini semantic evaluation and auto-fix require an opt-in Pro workflow and the relevant API configuration. Teams should review provider retention and data-processing terms for their deployment.
-- **Git branch safety net:** Auto-fix mutations run on disposable branches, leaving the active branch untouched until a developer reviews and applies the diff.
-- **Validation before review:** Proposed changes are checked with ESLint and Prettier where configured. Passing tooling does not guarantee semantic correctness or eliminate security review.
-- **Credential hygiene:** Store secrets in environment configuration or a secret manager, scope them to the minimum required permissions, and rotate them if exposure is suspected.
+- **Local by default:** Core AST, clone, import, and architecture scans run locally without uploading source code.
+- **Explicit AI boundary:** Gemini semantic analysis and refactor previews in the VS Code extension are opt-in and require a user-configured Gemini API key stored in VS Code `SecretStorage`.
+- **Verification before commit:** CLI `--fix --verify` runs configured build/test commands and rolls back edits automatically if verification fails.
+- **Credential hygiene:** Store API keys and tokens in environment variables, GitHub Secrets, or VS Code `SecretStorage`. Never commit secrets to the repository.
 
 ## License
 
-No license file is currently declared in the repository. Until an approved `LICENSE` file is added, all rights are reserved. Do not redistribute or use this project as open-source software without the team's written authorization.
+No license file is currently declared at the repository root. Until an approved `LICENSE` file is added, all rights are reserved. Do not redistribute or use this project as open-source software without the team's written authorization.
 
 ## Team Credits & Academic Affiliation
 
@@ -186,4 +184,4 @@ AntiSlop.dev is developed by the Full Stack AI team at the **School of Computer 
 
 ## Contributing
 
-Contributions should preserve the boundaries between engine, editor UI, remediation, and platform layers. New rules should include a stable identifier, category, severity, source range, explanation, and focused examples or tests. Do not include real credentials or private source code in issues and pull requests.
+Contributions should preserve the boundaries between engine (`packages/`), editor UI (`vscode-extension/`), and platform (`frontend/`). New rules should include a stable identifier, category, severity, source range, explanation, and focused tests. Do not include real credentials or private source code in issues or pull requests.
