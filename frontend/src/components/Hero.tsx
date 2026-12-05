@@ -96,7 +96,7 @@ export default function Hero() {
               <span className="inline-block w-2 h-[1em] bg-muted-foreground ml-1 align-middle" />
             </div>
             <p className="text-[#F5F5F4]/80 text-lg md:text-xl leading-relaxed max-w-lg font-sans">
-              An advanced <strong className="text-[#F5F5F4] font-semibold italic">diagnostic engine</strong> that purges AI bloat and refactors <strong className="text-terminal-green font-semibold">low-quality boilerplate</strong> before it hits your <strong className="text-[#F5F5F4] font-semibold italic">production codebase</strong>.
+              The <strong className="text-[#F5F5F4] font-semibold italic">code quality infrastructure layer</strong> for AI-generated software — stopping <strong className="text-terminal-green font-semibold">AI technical debt, clones &amp; security risks</strong> before they reach production.
             </p>
           </div>
 
