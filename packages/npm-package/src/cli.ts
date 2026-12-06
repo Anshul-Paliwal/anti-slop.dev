@@ -2,6 +2,10 @@
 import path from 'node:path';
 import { Command } from 'commander';
 import type { OutputFormat, QualityGateConfig } from '@anti-slop/shared';
+import {
+  DEFAULT_DASHBOARD_URL,
+  resolveEffectiveBearerToken,
+} from '@anti-slop/shared';
 import { runScanPipeline, type PipelineResult } from './orchestrator.js';
 import { renderTerminalReport } from './reporter/terminal';
 import { writeMarkdownReport } from './reporter/markdown';
@@ -11,8 +15,14 @@ import {
   generateGithubPrComment,
   upsertGithubPrComment,
 } from './reporter/github-pr';
-import { uploadScanReport } from './reporter/upload';
 import { uploadScanToDashboard } from './reporter/uploader';
+import {
+  runCliAuthLogin,
+  runCliAuthLogout,
+  runCliAuthSignup,
+  runCliAuthStatus,
+} from './auth/cli-auth';
+import { loadStoredAuthSession, saveStoredAuthSession } from './auth/store';
 import { logger } from './utils/logger';
 
 const program = new Command();
@@ -40,64 +50,27 @@ async function uploadPipelineResult(
   result: PipelineResult,
   opts: PipelineOutputOptions
 ): Promise<void> {
-  if (!opts.upload) return;
+  const storedSession = loadStoredAuthSession();
+  const explicitToken = opts.token || process.env.ANTISLOP_TOKEN;
+  const shouldAutoUpload = opts.upload !== false && (Boolean(opts.upload) || Boolean(storedSession) || Boolean(explicitToken));
+  if (!shouldAutoUpload) return;
 
   const dashboardUrl =
     typeof opts.upload === 'string'
       ? opts.upload
-      : opts.dashboardUrl || process.env.ANTISLOP_DASHBOARD_URL || 'http://localhost:3000';
-  const token = opts.token || process.env.ANTISLOP_TOKEN;
-
-  if (dashboardUrl.replace(/\/+$/, '').endsWith('/api/scans')) {
-    const projectName = opts.project || path.basename(path.resolve(process.cwd(), targetPath));
-    const uploadRes = await uploadScanReport(
-      dashboardUrl,
-      {
-        project: projectName,
-        slopIndex: result.score.slopIndex,
-        grade: result.score.grade,
-        totalFiles: result.totalProcessedFiles,
-        durationMs: result.totalDurationMs,
-        issueCount: result.issues.length,
-        newIssuesCount: result.maintenanceImpact.newIssuesCount,
-        errorCount: result.issues.filter((i) => i.severity === 'error').length,
-        warningCount: result.issues.filter((i) => i.severity === 'warning').length,
-        infoCount: result.issues.filter(
-          (i) => i.severity === 'info' || i.severity === 'hint'
-        ).length,
-        fixableCount: result.metrics.fixableIssueCount,
-        architectureViolations: result.metrics.architectureViolationCount ?? 0,
-        estimatedDebtHours: result.maintenanceImpact.estimatedDebtHours,
-        annualMaintenanceHours: result.maintenanceImpact.annualMaintenanceHours,
-        aiDebtScore: result.aiAttribution.aiDebtScore,
-        gatePassed: result.gateResult.passed,
-        prNumber: opts.pr,
-        metrics: result.metrics,
-        penalties: result.score.penalties,
-        topIssues: result.issues.slice(0, 25).map((i) => ({
-          ruleId: i.ruleId,
-          category: i.category,
-          severity: i.severity,
-          file: i.location.file,
-          line: i.location.line,
-          message: i.message,
-          introducedInDiff: i.introducedInDiff,
-        })),
-      },
-      token
-    );
-
-    if (uploadRes.ok) {
-      logger.success(`Uploaded scan ${uploadRes.scanId || ''} to ${dashboardUrl}`);
-    } else {
-      logger.warn(`Failed to upload scan: ${uploadRes.error}`);
-    }
-    return;
-  }
+      : opts.dashboardUrl ||
+        process.env.ANTISLOP_DASHBOARD_URL ||
+        storedSession?.dashboardUrl ||
+        DEFAULT_DASHBOARD_URL;
+  const token = await resolveEffectiveBearerToken(
+    storedSession,
+    explicitToken,
+    saveStoredAuthSession
+  );
 
   if (!token) {
     logger.warn(
-      'Skipping dashboard upload: set ANTISLOP_TOKEN or pass --token <as_live_...>.'
+      `Skipping dashboard upload: run "antislop auth login" or set ANTISLOP_TOKEN (or generate a token at ${dashboardUrl.replace(/\/+$/, '')}/dashboard/cli).`
     );
     return;
   }
@@ -125,8 +98,11 @@ async function uploadPipelineResult(
     },
   });
 
+  const cleanBase = dashboardUrl
+    .replace(/\/+$/, '')
+    .replace(/\/api\/scans(?:\/ingest)?$/i, '');
   logger.success(
-    `Synced ${uploaded.issueCount} issue(s) to audit queue: ${dashboardUrl.replace(/\/+$/, '')}/dashboard/reports/${uploaded.scanRunId}`
+    `Synced ${uploaded.issueCount} issue(s) to audit queue: ${cleanBase}/dashboard/reports/${uploaded.scanRunId}`
   );
 }
 
@@ -276,7 +252,8 @@ program
   .option('-e, --extensions <exts...>', 'Custom file extensions to include')
   .option('--ignore <patterns...>', 'Additional ignore patterns')
   .option('--max-file-size <kb>', 'Maximum file size in KB to analyze (default: 1024)', (val) => parseInt(val, 10))
-  .option('--upload [url]', 'Upload scan results to AntiSlop dashboard (defaults to ANTISLOP_DASHBOARD_URL or http://localhost:3000)')
+  .option('--upload [url]', `Upload scan results to AntiSlop dashboard (auto-enabled when signed in; defaults to ${DEFAULT_DASHBOARD_URL})`)
+  .option('--no-upload', 'Skip automatic dashboard upload even when signed in')
   .option('--dashboard-url <url>', 'Dashboard base URL when using --upload without an inline URL')
   .option('--token <token>', 'Dashboard sync token (prefer ANTISLOP_TOKEN env var to avoid shell history)')
   .option('--project <name>', 'Project name for uploaded dashboard scan')
@@ -333,7 +310,8 @@ program
   .option('--enforce-gate', 'Exit with code 1 if CI/CD quality gate fails', true)
   .option('-f, --format <format>', 'Output format: github-pr | json | sarif | terminal', 'github-pr')
   .option('-o, --output <file>', 'Write report to file')
-  .option('--upload [url]', 'Upload PR scan telemetry to AntiSlop dashboard')
+  .option('--upload [url]', 'Upload PR scan telemetry to AntiSlop dashboard (auto-enabled when signed in)')
+  .option('--no-upload', 'Skip automatic dashboard upload even when signed in')
   .option('--dashboard-url <url>', 'Dashboard base URL when using --upload without an inline URL')
   .option('--token <token>', 'Dashboard API token (defaults to ANTISLOP_TOKEN)')
   .option('--project <name>', 'Project name for dashboard')
@@ -378,7 +356,8 @@ program
   .option('--max-debt-hours <n>', 'Maximum allowed estimated debt hours', (v) => parseFloat(v))
   .option('--base <ref>', 'Optional git base ref for diff scoping')
   .option('--config <file>', 'Path to .antislop.json config')
-  .option('--upload [url]', 'Upload gate result to AntiSlop dashboard')
+  .option('--upload [url]', 'Upload gate result to AntiSlop dashboard (auto-enabled when signed in)')
+  .option('--no-upload', 'Skip automatic dashboard upload even when signed in')
   .option('--dashboard-url <url>', 'Dashboard base URL when using --upload without an inline URL')
   .option('--token <token>', 'Dashboard API token (defaults to ANTISLOP_TOKEN)')
   .option('--project <name>', 'Project name for dashboard')
@@ -423,6 +402,77 @@ program
       logger.success('CI/CD Quality Gate passed.');
     } catch (err: any) {
       logger.error(err?.message || 'Quality gate failed');
+      process.exit(1);
+    }
+  });
+
+const authCommand = program
+  .command('auth')
+  .description('Authenticate CLI with Supabase using the shared dashboard auth pipeline');
+
+authCommand
+  .command('login')
+  .description('Sign in via browser SSO or Supabase email/password')
+  .option('--email <email>', 'Supabase account email (uses direct password auth instead of browser)')
+  .option('--password <password>', 'Supabase account password (prefer prompt to avoid shell history)')
+  .option('--dashboard-url <url>', `Dashboard base URL (default: ${DEFAULT_DASHBOARD_URL})`)
+  .option('--no-browser', 'Prompt for email and password in terminal instead of opening browser')
+  .action(async (options) => {
+    try {
+      await runCliAuthLogin({
+        email: options.email,
+        password: options.password,
+        dashboardUrl: options.dashboardUrl,
+        browser: options.browser,
+      });
+    } catch (err: any) {
+      logger.error(err?.message || 'Supabase login failed');
+      process.exit(1);
+    }
+  });
+
+authCommand
+  .command('signup')
+  .description('Create a new AntiSlop Supabase account')
+  .option('--email <email>', 'Account email')
+  .option('--password <password>', 'Account password (min 6 chars)')
+  .option('--name <fullName>', 'Display name')
+  .option('--dashboard-url <url>', `Dashboard base URL (default: ${DEFAULT_DASHBOARD_URL})`)
+  .action(async (options) => {
+    try {
+      await runCliAuthSignup({
+        email: options.email,
+        password: options.password,
+        name: options.name,
+        dashboardUrl: options.dashboardUrl,
+      });
+    } catch (err: any) {
+      logger.error(err?.message || 'Supabase signup failed');
+      process.exit(1);
+    }
+  });
+
+authCommand
+  .command('status')
+  .alias('whoami')
+  .description('Show current Supabase authentication state')
+  .action(async () => {
+    try {
+      await runCliAuthStatus();
+    } catch (err: any) {
+      logger.error(err?.message || 'Failed to read auth status');
+      process.exit(1);
+    }
+  });
+
+authCommand
+  .command('logout')
+  .description('Sign out of Supabase and revoke local CLI credentials')
+  .action(async () => {
+    try {
+      await runCliAuthLogout();
+    } catch (err: any) {
+      logger.error(err?.message || 'Logout failed');
       process.exit(1);
     }
   });
